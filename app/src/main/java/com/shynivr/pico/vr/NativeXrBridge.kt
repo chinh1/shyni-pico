@@ -32,7 +32,8 @@ class NativeXrBridge(
         panelVisible: Boolean
     ) = nativeSetConfig(projection, stereo, distance, scale, heightOffset, curvature, cinemaDim, panelVisible)
 
-    fun setVideoAspect(aspect: Float) = nativeSetVideoAspect(aspect)
+    fun setVideoSize(width: Int, height: Int, aspect: Float) = nativeSetVideoSize(width, height, aspect)
+    fun setSharpness(sharpness: Float) = nativeSetSharpness(sharpness)
     fun setVideoTexMatrix(matrix: FloatArray) = nativeSetVideoTexMatrix(matrix)
     fun recenter() = nativeRecenter()
     fun uploadPanelBitmap(bitmap: Bitmap) = nativeUploadPanelBitmap(bitmap)
@@ -67,7 +68,8 @@ class NativeXrBridge(
         cinemaDim: Float,
         panelVisible: Boolean
     )
-    private external fun nativeSetVideoAspect(aspect: Float)
+    private external fun nativeSetVideoSize(width: Int, height: Int, aspect: Float)
+    private external fun nativeSetSharpness(sharpness: Float)
     private external fun nativeSetVideoTexMatrix(matrix: FloatArray)
     private external fun nativeRecenter()
     private external fun nativeUploadPanelBitmap(bitmap: Bitmap)
@@ -79,6 +81,10 @@ class NativeXrBridge(
         const val ACTION_SEEK_BACK = 3
         const val ACTION_SEEK_FORWARD = 4
         const val ACTION_RECENTER = 5
+        const val ACTION_VOL_UP = 6
+        const val ACTION_VOL_DOWN = 7
+        const val ACTION_SCALE_UP = 8
+        const val ACTION_SCALE_DOWN = 9
 
         val loaded: Boolean = runCatching {
             System.loadLibrary("openxr_loader")

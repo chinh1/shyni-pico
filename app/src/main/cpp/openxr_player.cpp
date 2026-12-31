@@ -47,12 +47,15 @@ enum ProjectionMode : int {
 struct VrConfig {
     int projection = PROJ_CURVED;
     int stereo = 0; // 0=MONO, 1=SBS, 2=OU, 3=SBS_SWAP, 4=OU_SWAP
-    float distance = 3.2f;
-    float scale = 1.0f;
+    float distance = 3.0f;
+    float scale = 1.25f;
     float heightOffset = 0.0f;
-    float curvature = 0.45f;
-    float cinemaDim = 0.85f;
+    float curvature = 0.38f;
+    float cinemaDim = 0.65f;
+    float sharpness = 0.35f;
     float videoAspect = 16.0f / 9.0f;
+    float videoTexW = 1920.0f;
+    float videoTexH = 1080.0f;
     bool panelVisible = true;
     bool dirtyMesh = true;
 };
@@ -187,11 +190,12 @@ public:
     float recenterYaw = 0.0f;
 
     // GL resources
-    GLuint videoProg = 0, panelProg = 0, colorProg = 0, floorProg = 0;
-    GLint uVideoMvp = -1, uVideoTexMatrix = -1, uVideoTex = -1, uVideoEye = -1, uVideoStereo = -1;
+    GLuint videoProg = 0, panelProg = 0, colorProg = 0, floorProg = 0, backdropProg = 0;
+    GLint uVideoMvp = -1, uVideoTexMatrix = -1, uVideoTex = -1, uVideoEye = -1, uVideoStereo = -1, uVideoTexel = -1, uVideoSharp = -1;
     GLint uPanelMvp = -1, uPanelTex = -1, uPanelAlpha = -1;
     GLint uColorMvp = -1, uColorVal = -1;
     GLint uFloorMvp = -1, uFloorDim = -1;
+    GLint uBackdropMvp = -1, uBackdropDim = -1;
 
     GLuint videoTex = 0;
     GLuint panelTex = 0;
@@ -199,9 +203,11 @@ public:
     GLuint rayVao = 0, rayVbo = 0;
 
     Mesh screenMesh;
+    Mesh bezelMesh;
     Mesh panelMesh;
     Mesh subMesh;
     Mesh floorMesh;
+    Mesh domeMesh;
 
     int lastScreenProj = -1;
     float lastScreenAspect = -1.0f;
@@ -401,17 +407,22 @@ private:
         xrEnumerateSwapchainFormats(xrSession, 0, &fmtCount, nullptr);
         std::vector<int64_t> formats(fmtCount);
         xrEnumerateSwapchainFormats(xrSession, fmtCount, &fmtCount, formats.data());
+        // Prefer linear GL_RGBA8 so video doesn't get double-gamma washed out on PICO 4!
         int64_t chosenFmt = formats.empty() ? GL_RGBA8 : formats[0];
         for (int64_t f : formats) {
-            if (f == GL_SRGB8_ALPHA8) { chosenFmt = f; break; }
-            if (f == GL_RGBA8) { chosenFmt = f; }
+            if (f == GL_RGBA8) { chosenFmt = f; break; }
         }
 
         swapchains.resize(viewCount);
         for (uint32_t i = 0; i < viewCount; ++i) {
             auto& sc = swapchains[i];
-            sc.width = static_cast<int32_t>(configViews[i].recommendedImageRectWidth);
-            sc.height = static_cast<int32_t>(configViews[i].recommendedImageRectHeight);
+            // 1.25x supersampling for noticeably sharper video & VR panel text!
+            int32_t reqW = static_cast<int32_t>(configViews[i].recommendedImageRectWidth * 1.25f);
+            int32_t reqH = static_cast<int32_t>(configViews[i].recommendedImageRectHeight * 1.25f);
+            int32_t maxW = static_cast<int32_t>(configViews[i].maxImageRectWidth);
+            int32_t maxH = static_cast<int32_t>(configViews[i].maxImageRectHeight);
+            sc.width = std::min(reqW, maxW > 0 ? maxW : reqW);
+            sc.height = std::min(reqH, maxH > 0 ? maxH : reqH);
             XrSwapchainCreateInfo sci{};
             sci.type = XR_TYPE_SWAPCHAIN_CREATE_INFO;
             sci.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
@@ -552,6 +563,8 @@ private:
         uVideoTex = glGetUniformLocation(videoProg, "uTex");
         uVideoEye = glGetUniformLocation(videoProg, "uEye");
         uVideoStereo = glGetUniformLocation(videoProg, "uStereoMode");
+        uVideoTexel = glGetUniformLocation(videoProg, "uTexelSize");
+        uVideoSharp = glGetUniformLocation(videoProg, "uSharpness");
 
         panelProg = linkProgram(kPanelVertexShader, kPanelFragmentShader);
         uPanelMvp = glGetUniformLocation(panelProg, "uMvp");
@@ -565,6 +578,10 @@ private:
         floorProg = linkProgram(kFloorVertexShader, kFloorFragmentShader);
         uFloorMvp = glGetUniformLocation(floorProg, "uMvp");
         uFloorDim = glGetUniformLocation(floorProg, "uDim");
+
+        backdropProg = linkProgram(kBackdropVertexShader, kBackdropFragmentShader);
+        uBackdropMvp = glGetUniformLocation(backdropProg, "uMvp");
+        uBackdropDim = glGetUniformLocation(backdropProg, "uDim");
 
         // External video texture for Media3 SurfaceTexture
         glGenTextures(1, &videoTex);
@@ -599,9 +616,10 @@ private:
         glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), (void*)0);
         glBindVertexArray(0);
 
-        buildFlatQuad(panelMesh, 1.9f, 0.84f, true);
-        buildFlatQuad(subMesh, 2.2f, 0.34f, true);
-        buildFloorPlane(floorMesh, 18.0f, -1.45f);
+        buildFlatQuad(panelMesh, 2.05f, 0.96f, true);
+        buildFlatQuad(subMesh, 2.4f, 0.36f, true);
+        buildFloorPlane(floorMesh, 20.0f, -1.45f);
+        buildSphereMesh(domeMesh, 32.0f, 360.0f, 36, 24);
 
         // Hand video OES texture ID to Kotlin to create SurfaceTexture + Surface for Media3
         env->CallVoidMethod(bridgeObj, midCreateVideoSurface, static_cast<jint>(videoTex));
@@ -615,19 +633,23 @@ private:
                     std::fabs(lastScreenScale - c.scale) > 0.01f;
         if (!need) return;
 
-        float aspect = (c.stereo == 1 || c.stereo == 3) ? c.videoAspect : c.videoAspect;
+        float aspect = c.videoAspect;
         if (aspect < 0.4f || aspect > 4.5f) aspect = 16.0f / 9.0f;
-        float w = 3.2f * c.scale;
+        float w = 3.4f * c.scale;
         float h = w / aspect;
 
         if (c.projection == PROJ_FLAT) {
             buildFlatQuad(screenMesh, w, h, false);
+            buildFlatQuad(bezelMesh, w + 0.08f, h + 0.08f, false);
         } else if (c.projection == PROJ_CURVED) {
             buildCurvedScreen(screenMesh, w, h, c.curvature, false);
+            buildCurvedScreen(bezelMesh, w + 0.08f, h + 0.08f, c.curvature, false);
         } else if (c.projection == PROJ_VR180) {
-            buildSphereMesh(screenMesh, 8.0f, 180.0f, 64, 48);
+            float rad = 8.0f / std::max(0.5f, c.scale * 0.75f);
+            buildSphereMesh(screenMesh, rad, 180.0f, 64, 48);
         } else {
-            buildSphereMesh(screenMesh, 8.0f, 360.0f, 72, 48);
+            float rad = 8.0f / std::max(0.5f, c.scale * 0.75f);
+            buildSphereMesh(screenMesh, rad, 360.0f, 72, 48);
         }
         lastScreenProj = c.projection;
         lastScreenAspect = c.videoAspect;
@@ -799,9 +821,18 @@ private:
                         tsGi.subactionPath = handPaths[h];
                         XrActionStateVector2f ts{XR_TYPE_ACTION_STATE_VECTOR2F};
                         xrGetActionStateVector2f(xrSession, &tsGi, &ts);
-                        if (ts.isActive && seekCooldown <= 0.0f && std::fabs(ts.currentState.x) > 0.72f) {
-                            env->CallVoidMethod(bridgeObj, midControllerAction, ts.currentState.x > 0 ? 4 : 3);
-                            seekCooldown = 0.55f;
+                        if (ts.isActive && seekCooldown <= 0.0f) {
+                            if (std::fabs(ts.currentState.x) > 0.72f) {
+                                env->CallVoidMethod(bridgeObj, midControllerAction, ts.currentState.x > 0 ? 4 : 3);
+                                seekCooldown = 0.5f;
+                            } else if (std::fabs(ts.currentState.y) > 0.72f) {
+                                // Left stick Y = Volume, Right stick Y = Screen Size!
+                                int act = (h == 0)
+                                    ? (ts.currentState.y > 0 ? 6 : 7)   // vol + / -
+                                    : (ts.currentState.y > 0 ? 8 : 9);  // scale + / -
+                                env->CallVoidMethod(bridgeObj, midControllerAction, act);
+                                seekCooldown = 0.22f;
+                            }
                         }
 
                         XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
@@ -819,7 +850,7 @@ private:
 
                             if (localCfg.panelVisible) {
                                 float u = 0, v = 0, d = 0;
-                                if (intersectPanelPlane(orig, dir, panelPos, recenterYaw, 1.9f, 0.84f, u, v, d)) {
+                                if (intersectPanelPlane(orig, dir, panelPos, recenterYaw, 2.05f, 0.96f, u, v, d)) {
                                     rayEnd[h] = orig + dir * d;
                                     if (d < bestDist) {
                                         bestDist = d;
@@ -877,7 +908,18 @@ private:
                     Mat4 projMat = Mat4::projectionFromFov(views[eye].fov, 0.05f, 100.0f);
                     Mat4 vp = Mat4::multiply(projMat, viewMat);
 
-                    // 1. Dark cinema floor grid (spatial comfort, hidden in 360 mode)
+                    // 0. Soft ambient cinema dome (hidden in 360 mode)
+                    if (localCfg.projection != PROJ_VR360 && backdropProg) {
+                        glDepthMask(GL_FALSE);
+                        glUseProgram(backdropProg);
+                        Mat4 domeMvp = Mat4::multiply(vp, Mat4::rotateY(recenterYaw));
+                        glUniformMatrix4fv(uBackdropMvp, 1, GL_FALSE, domeMvp.m);
+                        glUniform1f(uBackdropDim, localCfg.cinemaDim);
+                        domeMesh.draw();
+                        glDepthMask(GL_TRUE);
+                    }
+
+                    // 1. Dark cinema stage floor with bounce glow (hidden in 360 mode)
                     if (localCfg.projection != PROJ_VR360 && floorProg) {
                         glUseProgram(floorProg);
                         glUniformMatrix4fv(uFloorMvp, 1, GL_FALSE, vp.m);
@@ -885,7 +927,20 @@ private:
                         floorMesh.draw();
                     }
 
-                    // 2. Video screen / hemisphere / sphere
+                    // 1.5 Sleek screen bezel behind Flat/Curved cinema screens
+                    if ((localCfg.projection == PROJ_FLAT || localCfg.projection == PROJ_CURVED) && colorProg) {
+                        glUseProgram(colorProg);
+                        Mat4 bezelModel = Mat4::multiply(
+                            Mat4::rotateY(recenterYaw),
+                            Mat4::translation(0.0f, localCfg.heightOffset, -localCfg.distance - 0.03f)
+                        );
+                        Mat4 bezelMvp = Mat4::multiply(vp, bezelModel);
+                        glUniformMatrix4fv(uColorMvp, 1, GL_FALSE, bezelMvp.m);
+                        glUniform4f(uColorVal, 0.06f, 0.09f, 0.14f, 1.0f);
+                        bezelMesh.draw();
+                    }
+
+                    // 2. Video screen / hemisphere / sphere with CAS-style mild sharpening
                     if (videoProg) {
                         glUseProgram(videoProg);
                         Mat4 mvp = Mat4::multiply(vp, screenModel);
@@ -896,6 +951,8 @@ private:
                         glUniform1i(uVideoTex, 0);
                         glUniform1i(uVideoEye, static_cast<int>(eye));
                         glUniform1i(uVideoStereo, localCfg.stereo);
+                        glUniform2f(uVideoTexel, 1.0f / std::max(1.0f, localCfg.videoTexW), 1.0f / std::max(1.0f, localCfg.videoTexH));
+                        glUniform1f(uVideoSharp, localCfg.sharpness);
                         screenMesh.draw();
                     }
 
@@ -979,9 +1036,12 @@ private:
 
     void destroyAll() {
         screenMesh.destroy();
+        bezelMesh.destroy();
         panelMesh.destroy();
         subMesh.destroy();
         floorMesh.destroy();
+        domeMesh.destroy();
+        if (backdropProg) { glDeleteProgram(backdropProg); backdropProg = 0; }
         if (videoTex) { glDeleteTextures(1, &videoTex); videoTex = 0; }
         if (panelTex) { glDeleteTextures(1, &panelTex); panelTex = 0; }
         if (subTex) { glDeleteTextures(1, &subTex); subTex = 0; }
@@ -1089,13 +1149,24 @@ Java_com_shynivr_pico_vr_NativeXrBridge_nativeSetConfig(
 }
 
 JNIEXPORT void JNICALL
-Java_com_shynivr_pico_vr_NativeXrBridge_nativeSetVideoAspect(JNIEnv* /*env*/, jobject /*thiz*/, jfloat aspect) {
+Java_com_shynivr_pico_vr_NativeXrBridge_nativeSetVideoSize(JNIEnv* /*env*/, jobject /*thiz*/, jint w, jint h, jfloat aspect) {
     if (!gEngine) return;
     std::lock_guard<std::mutex> lock(gEngine->cfgMutex);
+    if (w > 0 && h > 0) {
+        gEngine->cfg.videoTexW = static_cast<float>(w);
+        gEngine->cfg.videoTexH = static_cast<float>(h);
+    }
     if (aspect > 0.2f && aspect < 5.0f) {
         gEngine->cfg.videoAspect = aspect;
         gEngine->cfg.dirtyMesh = true;
     }
+}
+
+JNIEXPORT void JNICALL
+Java_com_shynivr_pico_vr_NativeXrBridge_nativeSetSharpness(JNIEnv* /*env*/, jobject /*thiz*/, jfloat sharpness) {
+    if (!gEngine) return;
+    std::lock_guard<std::mutex> lock(gEngine->cfgMutex);
+    gEngine->cfg.sharpness = std::max(0.0f, std::min(1.0f, sharpness));
 }
 
 JNIEXPORT void JNICALL

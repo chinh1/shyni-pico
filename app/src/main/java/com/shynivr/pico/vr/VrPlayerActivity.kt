@@ -1,7 +1,9 @@
 package com.shynivr.pico.vr
 
+import android.content.Context
 import android.content.Intent
 import android.graphics.SurfaceTexture
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
@@ -12,14 +14,19 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.annotation.OptIn
 import androidx.lifecycle.lifecycleScope
+import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.text.CueGroup
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import com.shynivr.pico.MainActivity
@@ -38,10 +45,10 @@ import kotlinx.serialization.json.Json
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Dedicated immersive OpenXR VR theater player activity for PICO 4 & PICO 4 Ultra.
- * Runs Media3 ExoPlayer decoding into a zero-copy SurfaceTexture mapped onto OpenXR
- * stereo geometry (Flat / Curved / 180° / 360° with Mono / SBS / OU packing),
- * paired with a separate VR-only floating control panel and subtitle overlay quad.
+ * Dedicated immersive OpenXR VR theater player for PICO 4 & PICO 4 Ultra.
+ * Uses FFmpeg audio decoding (AC3/EAC3/DTS/TrueHD/FLAC/AAC/Opus),
+ * 1.25x supersampled GL_RGBA8 OpenXR swapchains, CAS-style video sharpening,
+ * ambient cinema dome + stage bounce glow, and a 1440×680 glass VR control panel.
  */
 class VrPlayerActivity : ComponentActivity(), NativeXrBridge.Listener {
 
@@ -51,6 +58,7 @@ class VrPlayerActivity : ComponentActivity(), NativeXrBridge.Listener {
     private val newFrameAvailable = AtomicBoolean(false)
 
     private lateinit var bridge: NativeXrBridge
+    private lateinit var audioManager: AudioManager
     private val panelRenderer = VrControlPanelRenderer()
     private val subtitleRenderer = VrSubtitleRenderer()
 
@@ -68,12 +76,21 @@ class VrPlayerActivity : ComponentActivity(), NativeXrBridge.Listener {
     private var lastHoverV = 0f
     private var lastHovered = false
     private var lastPanelDrawMs = 0L
-    private var currentSubtitleText = ""
     private var fallbackTriggered = false
+
+    private var currentSpeedIndex = 1 // 1.0f
+    private val speeds = listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
+    private val dimPresets = listOf(0.2f, 0.5f, 0.78f, 1.0f)
+    private val sharpPresets = listOf(0.0f, 0.25f, 0.45f, 0.7f)
+
+    private var audioTrackLabel = "오디오: 자동"
+    private var subtitleTrackLabel = "자막: 자동"
+    private var subtitlesDisabled = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
 
         val raw = intent.getStringExtra(MainActivity.EXTRA_PLAYBACK_JSON)
         val pb = raw?.let { runCatching { json.decodeFromString<ResolvedPlayback>(it) }.getOrNull() }
@@ -94,6 +111,7 @@ class VrPlayerActivity : ComponentActivity(), NativeXrBridge.Listener {
 
         bridge = NativeXrBridge(this)
         pushConfigToNative()
+        bridge.setSharpness(vrPrefs.sharpness)
         renderAndUploadPanel(force = true)
         bridge.start(this)
 
@@ -127,7 +145,7 @@ class VrPlayerActivity : ComponentActivity(), NativeXrBridge.Listener {
         super.onDestroy()
     }
 
-    // ---- NativeXrBridge.Listener (invoked from native OpenXR render thread) ----
+    // ---- NativeXrBridge.Listener (native OpenXR render thread) ----
 
     override fun onCreateVideoSurface(textureId: Int) {
         val st = SurfaceTexture(textureId).apply {
@@ -152,7 +170,7 @@ class VrPlayerActivity : ComponentActivity(), NativeXrBridge.Listener {
 
     override fun onPanelPointer(u: Float, v: Float, hovered: Boolean, clicked: Boolean) {
         val moved = hovered != lastHovered ||
-            (hovered && (kotlin.math.abs(u - lastHoverU) > 0.008f || kotlin.math.abs(v - lastHoverV) > 0.008f))
+            (hovered && (kotlin.math.abs(u - lastHoverU) > 0.006f || kotlin.math.abs(v - lastHoverV) > 0.006f))
         lastHoverU = u
         lastHoverV = v
         lastHovered = hovered
@@ -160,7 +178,7 @@ class VrPlayerActivity : ComponentActivity(), NativeXrBridge.Listener {
             mainHandler.post { handlePanelClick(u, v) }
         } else if (moved) {
             val now = System.currentTimeMillis()
-            if (now - lastPanelDrawMs > 32L) {
+            if (now - lastPanelDrawMs > 28L) {
                 lastPanelDrawMs = now
                 mainHandler.post { renderAndUploadPanel(force = true) }
             }
@@ -179,6 +197,10 @@ class VrPlayerActivity : ComponentActivity(), NativeXrBridge.Listener {
                 NativeXrBridge.ACTION_SEEK_BACK -> seekRelative(-15_000L)
                 NativeXrBridge.ACTION_SEEK_FORWARD -> seekRelative(15_000L)
                 NativeXrBridge.ACTION_RECENTER -> bridge.recenter()
+                NativeXrBridge.ACTION_VOL_UP -> adjustVolume(1)
+                NativeXrBridge.ACTION_VOL_DOWN -> adjustVolume(-1)
+                NativeXrBridge.ACTION_SCALE_UP -> adjustScale(0.15f)
+                NativeXrBridge.ACTION_SCALE_DOWN -> adjustScale(-0.15f)
             }
         }
     }
@@ -187,27 +209,43 @@ class VrPlayerActivity : ComponentActivity(), NativeXrBridge.Listener {
         mainHandler.post { fallbackTo2D(reason) }
     }
 
-    // ---- ExoPlayer setup ----
+    // ---- ExoPlayer + FFmpeg Audio Extension ----
 
     @OptIn(UnstableApi::class)
     private fun initExoPlayer(surface: Surface) {
         val pb = playback ?: return
         val dsFactory = OkHttpDataSource.Factory(ShyniApi.okHttp)
             .setDefaultRequestProperties(pb.headers)
-        val player = ExoPlayer.Builder(this)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(dsFactory))
+
+        // Enable Jellyfin Media3 FFmpeg audio extension (AC3 / EAC3 / DTS / TrueHD / FLAC / AAC / Opus)
+        val renderersFactory = DefaultRenderersFactory(this)
+            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
+
+        val audioAttrs = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
             .build()
+
+        val player = ExoPlayer.Builder(this, renderersFactory)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(dsFactory))
+            .setAudioAttributes(audioAttrs, true)
+            .build()
+        player.volume = 1.0f
         exoPlayer = player
 
         player.setVideoSurface(surface)
         player.addListener(object : Player.Listener {
             override fun onVideoSizeChanged(videoSize: VideoSize) {
-                updateVideoAspectForStereo()
+                updateVideoSizeAndAspect()
+            }
+
+            override fun onTracksChanged(tracks: Tracks) {
+                updateTrackLabels(tracks)
+                renderAndUploadPanel(force = true)
             }
 
             override fun onCues(cueGroup: CueGroup) {
-                val txt = cueGroup.cues.mapNotNull { it.text?.toString() }.joinToString("\n")
-                currentSubtitleText = txt
+                val txt = if (subtitlesDisabled) "" else cueGroup.cues.mapNotNull { it.text?.toString() }.joinToString("\n")
                 subtitleRenderer.renderIfChanged(txt, vrPrefs.subtitleSizeSp + 10f)?.let { bmp ->
                     bridge.uploadSubtitleBitmap(bmp)
                 }
@@ -217,13 +255,8 @@ class VrPlayerActivity : ComponentActivity(), NativeXrBridge.Listener {
                 renderAndUploadPanel(force = true)
             }
 
-            override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+            override fun onPlayerError(error: PlaybackException) {
                 val causeMsg = error.cause?.message ?: error.message ?: error.errorCodeName
-                Toast.makeText(
-                    this@VrPlayerActivity,
-                    "VR 재생 오류 (${error.errorCodeName}): $causeMsg",
-                    Toast.LENGTH_LONG
-                ).show()
                 fallbackTo2D("VR 재생 오류 (${error.errorCodeName}): $causeMsg")
             }
         })
@@ -253,6 +286,90 @@ class VrPlayerActivity : ComponentActivity(), NativeXrBridge.Listener {
         renderAndUploadPanel(force = true)
     }
 
+    private fun updateTrackLabels(tracks: Tracks) {
+        var selAudio: String? = null
+        var selSub: String? = null
+        for (group in tracks.groups) {
+            if (group.type == C.TRACK_TYPE_AUDIO && group.isSelected) {
+                for (i in 0 until group.length) {
+                    if (group.isTrackSelected(i)) {
+                        val fmt = group.getTrackFormat(i)
+                        val lang = fmt.language?.uppercase() ?: "AUD"
+                        val codec = fmt.sampleMimeType?.substringAfter("/")?.uppercase().orEmpty()
+                        selAudio = "오디오: $lang $codec".trim()
+                    }
+                }
+            } else if (group.type == C.TRACK_TYPE_TEXT && group.isSelected) {
+                for (i in 0 until group.length) {
+                    if (group.isTrackSelected(i)) {
+                        val fmt = group.getTrackFormat(i)
+                        val lang = fmt.label ?: fmt.language?.uppercase() ?: "자막"
+                        selSub = "자막: $lang"
+                    }
+                }
+            }
+        }
+        audioTrackLabel = selAudio ?: "오디오: 없음"
+        subtitleTrackLabel = if (subtitlesDisabled) "자막: OFF" else (selSub ?: "자막: 없음")
+    }
+
+    private fun cycleTrack(type: Int) {
+        val p = exoPlayer ?: return
+        val groups = p.currentTracks.groups.filter { it.type == type }
+        if (groups.isEmpty()) {
+            if (type == C.TRACK_TYPE_TEXT) {
+                subtitlesDisabled = !subtitlesDisabled
+                updateTrackLabels(p.currentTracks)
+            }
+            return
+        }
+        val flat = mutableListOf<Pair<Tracks.Group, Int>>()
+        for (g in groups) {
+            for (i in 0 until g.length) flat += g to i
+        }
+        val curIdx = flat.indexOfFirst { (g, i) -> g.isTrackSelected(i) }
+
+        if (type == C.TRACK_TYPE_TEXT && curIdx == flat.lastIndex && !subtitlesDisabled) {
+            subtitlesDisabled = true
+            p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                .build()
+            subtitleRenderer.renderIfChanged("", vrPrefs.subtitleSizeSp + 10f)?.let { bridge.uploadSubtitleBitmap(it) }
+            updateTrackLabels(p.currentTracks)
+            return
+        }
+
+        val nextIdx = if (subtitlesDisabled || curIdx < 0) 0 else (curIdx + 1) % flat.size
+        subtitlesDisabled = if (type == C.TRACK_TYPE_TEXT) false else subtitlesDisabled
+        val (targetGroup, trackIdx) = flat[nextIdx]
+        p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+            .setTrackTypeDisabled(type, false)
+            .setOverrideForType(TrackSelectionOverride(targetGroup.mediaTrackGroup, listOf(trackIdx)))
+            .build()
+        updateTrackLabels(p.currentTracks)
+    }
+
+    private fun currentVolumePercent(): Int {
+        val max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+        val cur = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+        return ((cur.toFloat() / max) * 100f).toInt().coerceIn(0, 100)
+    }
+
+    private fun adjustVolume(step: Int) {
+        val max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+        val cur = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+        val next = (cur + step).coerceIn(0, max)
+        audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, next, 0)
+        renderAndUploadPanel(force = true)
+    }
+
+    private fun adjustScale(delta: Float) {
+        vrPrefs = vrPrefs.copy(screenScale = (vrPrefs.screenScale + delta).coerceIn(0.4f, 3.5f))
+        PrefsStore.saveVrPrefs(vrPrefs)
+        pushConfigToNative()
+        renderAndUploadPanel(force = true)
+    }
+
     // ---- VR Panel interaction ----
 
     private fun currentPanelState(): VrControlPanelRenderer.PanelState {
@@ -262,6 +379,12 @@ class VrPlayerActivity : ComponentActivity(), NativeXrBridge.Listener {
             isPlaying = p?.isPlaying ?: true,
             positionMs = p?.currentPosition ?: 0L,
             durationMs = p?.duration?.takeIf { it > 0L } ?: (playback?.durationMs ?: 0L),
+            volumePercent = currentVolumePercent(),
+            audioLabel = audioTrackLabel,
+            subtitleLabel = subtitleTrackLabel,
+            speed = speeds[currentSpeedIndex],
+            cinemaDim = vrPrefs.cinemaDimLevel,
+            sharpness = vrPrefs.sharpness,
             projection = projection,
             stereo = stereo,
             scale = vrPrefs.screenScale,
@@ -291,6 +414,26 @@ class VrPlayerActivity : ComponentActivity(), NativeXrBridge.Listener {
             VrControlPanelRenderer.UiEvent.TogglePlayPause -> togglePlayPause()
             VrControlPanelRenderer.UiEvent.SeekBack -> seekRelative(-15_000L)
             VrControlPanelRenderer.UiEvent.SeekForward -> seekRelative(15_000L)
+            VrControlPanelRenderer.UiEvent.VolDown -> adjustVolume(-1)
+            VrControlPanelRenderer.UiEvent.VolUp -> adjustVolume(1)
+            VrControlPanelRenderer.UiEvent.CycleAudioTrack -> cycleTrack(C.TRACK_TYPE_AUDIO)
+            VrControlPanelRenderer.UiEvent.CycleSubtitle -> cycleTrack(C.TRACK_TYPE_TEXT)
+            VrControlPanelRenderer.UiEvent.CycleSpeed -> {
+                currentSpeedIndex = (currentSpeedIndex + 1) % speeds.size
+                exoPlayer?.setPlaybackSpeed(speeds[currentSpeedIndex])
+            }
+            VrControlPanelRenderer.UiEvent.CycleDim -> {
+                val idx = dimPresets.indexOfFirst { kotlin.math.abs(it - vrPrefs.cinemaDimLevel) < 0.08f }
+                vrPrefs = vrPrefs.copy(cinemaDimLevel = dimPresets[(idx + 1) % dimPresets.size])
+                PrefsStore.saveVrPrefs(vrPrefs)
+                pushConfigToNative()
+            }
+            VrControlPanelRenderer.UiEvent.CycleSharpness -> {
+                val idx = sharpPresets.indexOfFirst { kotlin.math.abs(it - vrPrefs.sharpness) < 0.08f }
+                vrPrefs = vrPrefs.copy(sharpness = sharpPresets[(idx + 1) % sharpPresets.size])
+                PrefsStore.saveVrPrefs(vrPrefs)
+                bridge.setSharpness(vrPrefs.sharpness)
+            }
             VrControlPanelRenderer.UiEvent.Recenter -> bridge.recenter()
             VrControlPanelRenderer.UiEvent.HidePanel -> {
                 panelVisible = false
@@ -310,21 +453,17 @@ class VrPlayerActivity : ComponentActivity(), NativeXrBridge.Listener {
                 stereo = event.mode
                 vrPrefs = vrPrefs.copy(stereoId = stereo.id)
                 PrefsStore.saveVrPrefs(vrPrefs)
-                updateVideoAspectForStereo()
+                updateVideoSizeAndAspect()
                 pushConfigToNative()
             }
-            is VrControlPanelRenderer.UiEvent.AdjustScale -> {
-                vrPrefs = vrPrefs.copy(screenScale = (vrPrefs.screenScale + event.delta).coerceIn(0.5f, 2.4f))
-                PrefsStore.saveVrPrefs(vrPrefs)
-                pushConfigToNative()
-            }
+            is VrControlPanelRenderer.UiEvent.AdjustScale -> adjustScale(event.delta)
             is VrControlPanelRenderer.UiEvent.AdjustDistance -> {
-                vrPrefs = vrPrefs.copy(screenDistance = (vrPrefs.screenDistance + event.delta).coerceIn(1.2f, 8.0f))
+                vrPrefs = vrPrefs.copy(screenDistance = (vrPrefs.screenDistance + event.delta).coerceIn(1.0f, 10.0f))
                 PrefsStore.saveVrPrefs(vrPrefs)
                 pushConfigToNative()
             }
             is VrControlPanelRenderer.UiEvent.AdjustHeight -> {
-                vrPrefs = vrPrefs.copy(screenHeightOffset = (vrPrefs.screenHeightOffset + event.delta).coerceIn(-1.2f, 1.2f))
+                vrPrefs = vrPrefs.copy(screenHeightOffset = (vrPrefs.screenHeightOffset + event.delta).coerceIn(-1.5f, 1.5f))
                 PrefsStore.saveVrPrefs(vrPrefs)
                 pushConfigToNative()
             }
@@ -337,7 +476,7 @@ class VrPlayerActivity : ComponentActivity(), NativeXrBridge.Listener {
         renderAndUploadPanel(force = true)
     }
 
-    private fun updateVideoAspectForStereo() {
+    private fun updateVideoSizeAndAspect() {
         val vs = exoPlayer?.videoSize ?: return
         if (vs.width <= 0 || vs.height <= 0) return
         val rawAspect = (vs.width * vs.pixelWidthHeightRatio) / vs.height
@@ -346,7 +485,7 @@ class VrPlayerActivity : ComponentActivity(), NativeXrBridge.Listener {
             VrStereoMode.OU, VrStereoMode.OU_SWAP -> if (rawAspect < 1.2f) rawAspect * 2.0f else rawAspect
             VrStereoMode.MONO -> rawAspect
         }
-        bridge.setVideoAspect(adjusted)
+        bridge.setVideoSize(vs.width, vs.height, adjusted)
     }
 
     private fun pushConfigToNative() {

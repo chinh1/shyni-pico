@@ -155,13 +155,14 @@ data class ResolvedPlayback(
 data class VrPreferences(
     val projectionId: Int = VrProjection.CURVED.id,
     val stereoId: Int = VrStereoMode.MONO.id,
-    val screenDistance: Float = 3.2f,     // meters (1.2 .. 8.0)
-    val screenScale: Float = 1.0f,        // multiplier (0.5 .. 2.2)
-    val screenHeightOffset: Float = 0.0f, // meters (-1.2 .. 1.2)
-    val curvature: Float = 0.45f,         // 0.0 (flat) .. 1.0 (deep wrap)
-    val subtitleSizeSp: Float = 34f,
+    val screenDistance: Float = 3.0f,     // meters (1.0 .. 10.0)
+    val screenScale: Float = 1.25f,       // multiplier (0.4 .. 3.5)
+    val screenHeightOffset: Float = 0.0f, // meters (-1.5 .. 1.5)
+    val curvature: Float = 0.38f,         // 0.0 (flat) .. 1.0 (deep wrap)
+    val subtitleSizeSp: Float = 36f,
     val subtitleBottomMargin: Float = 0.12f,
-    val cinemaDimLevel: Float = 0.85f     // 0.0 (bright) .. 1.0 (pitch black void)
+    val cinemaDimLevel: Float = 0.65f,    // 0.0 (lounge) .. 1.0 (pitch black void)
+    val sharpness: Float = 0.35f          // 0.0 .. 1.0 (CAS unsharp)
 )
 
 class ApiException(override val message: String, val statusCode: Int = 0) : Exception(message)

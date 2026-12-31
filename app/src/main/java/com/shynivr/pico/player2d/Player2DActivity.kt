@@ -19,19 +19,29 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.lifecycleScope
+import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.shynivr.pico.MainActivity
 import com.shynivr.pico.data.ResolvedPlayback
@@ -48,7 +58,19 @@ class Player2DActivity : ComponentActivity() {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private var exoPlayer: ExoPlayer? = null
     private var playback: ResolvedPlayback? = null
-    private val errorText = androidx.compose.runtime.mutableStateOf<String?>(null)
+    private val errorText = mutableStateOf<String?>(null)
+    private val resizeModeIdx = mutableIntStateOf(0)
+    private val speedIdx = mutableIntStateOf(1)
+    private val audioLabel = mutableStateOf("오디오")
+    private val subLabel = mutableStateOf("자막")
+    private var subsDisabled = false
+
+    private val resizeModes = listOf(
+        AspectRatioFrameLayout.RESIZE_MODE_FIT to "맞춤",
+        AspectRatioFrameLayout.RESIZE_MODE_ZOOM to "채우기",
+        AspectRatioFrameLayout.RESIZE_MODE_FILL to "늘리기"
+    )
+    private val speeds = listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
 
     @OptIn(UnstableApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -63,15 +85,31 @@ class Player2DActivity : ComponentActivity() {
 
         val dsFactory = OkHttpDataSource.Factory(ShyniApi.okHttp)
             .setDefaultRequestProperties(pb.headers)
-        val player = ExoPlayer.Builder(this)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(dsFactory))
+
+        // Enable Jellyfin Media3 FFmpeg audio decoder (AC3/EAC3/DTS/TrueHD/FLAC/AAC/Opus)
+        val renderersFactory = DefaultRenderersFactory(this)
+            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
+
+        val audioAttrs = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
             .build()
+
+        val player = ExoPlayer.Builder(this, renderersFactory)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(dsFactory))
+            .setAudioAttributes(audioAttrs, true)
+            .build()
+        player.volume = 1.0f
         exoPlayer = player
 
-        player.addListener(object : androidx.media3.common.Player.Listener {
-            override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+        player.addListener(object : Player.Listener {
+            override fun onPlayerError(error: PlaybackException) {
                 val causeMsg = error.cause?.message ?: error.message ?: error.errorCodeName
                 errorText.value = "재생 오류 (${error.errorCodeName}): $causeMsg\nURL: ${pb.streamUrl.take(140)}"
+            }
+
+            override fun onTracksChanged(tracks: Tracks) {
+                updateLabels(tracks)
             }
         })
 
@@ -114,7 +152,11 @@ class Player2DActivity : ComponentActivity() {
                                 this.player = player
                                 useController = true
                                 keepScreenOn = true
+                                resizeMode = resizeModes[resizeModeIdx.intValue].first
                             }
+                        },
+                        update = { view ->
+                            view.resizeMode = resizeModes[resizeModeIdx.intValue].first
                         },
                         modifier = Modifier.fillMaxSize()
                     )
@@ -126,7 +168,7 @@ class Player2DActivity : ComponentActivity() {
                                 .background(Color(0xDD2A0E12))
                                 .padding(24.dp)
                         ) {
-                            Text(msg, color = Color(0xFFFFB4B4))
+                            Text(msg, color = Color(0xFFFFB4B4), fontSize = 14.sp)
                         }
                     }
 
@@ -134,19 +176,38 @@ class Player2DActivity : ComponentActivity() {
                         modifier = Modifier
                             .align(Alignment.TopEnd)
                             .fillMaxWidth()
-                            .background(Color(0x66000000))
-                            .padding(horizontal = 18.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                            .background(Color(0x88080C14))
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(pb.title, color = Color.White, modifier = Modifier.weight(1f))
-                        Spacer(Modifier.width(12.dp))
-                        Button(onClick = { switchToVr() }) {
-                            Text("VR 극장으로 전환")
+                        Text(pb.title, color = Color.White, fontSize = 15.sp, modifier = Modifier.weight(1f))
+                        OutlinedButton(onClick = { cycleTrack(C.TRACK_TYPE_AUDIO) }) {
+                            Text(audioLabel.value, fontSize = 12.sp)
                         }
-                        Spacer(Modifier.width(8.dp))
+                        OutlinedButton(onClick = { cycleTrack(C.TRACK_TYPE_TEXT) }) {
+                            Text(subLabel.value, fontSize = 12.sp)
+                        }
+                        OutlinedButton(onClick = {
+                            resizeModeIdx.intValue = (resizeModeIdx.intValue + 1) % resizeModes.size
+                        }) {
+                            Text(resizeModes[resizeModeIdx.intValue].second, fontSize = 12.sp)
+                        }
+                        OutlinedButton(onClick = {
+                            speedIdx.intValue = (speedIdx.intValue + 1) % speeds.size
+                            player.setPlaybackSpeed(speeds[speedIdx.intValue])
+                        }) {
+                            Text("${speeds[speedIdx.intValue]}x", fontSize = 12.sp)
+                        }
+                        Button(onClick = { switchToVr() }) {
+                            Text("VR 극장", fontSize = 13.sp)
+                        }
+                        OutlinedButton(onClick = { openExternalPlayer() }) {
+                            Text("외부앱", fontSize = 12.sp)
+                        }
+                        Spacer(Modifier.width(2.dp))
                         OutlinedButton(onClick = { finish() }) {
-                            Text("닫기")
+                            Text("닫기", fontSize = 12.sp)
                         }
                     }
                 }
@@ -161,12 +222,68 @@ class Player2DActivity : ComponentActivity() {
         }
     }
 
+    private fun updateLabels(tracks: Tracks) {
+        var aud = "오디오"
+        var sub = if (subsDisabled) "자막:OFF" else "자막"
+        for (g in tracks.groups) {
+            if (g.type == C.TRACK_TYPE_AUDIO && g.isSelected) {
+                for (i in 0 until g.length) {
+                    if (g.isTrackSelected(i)) {
+                        val f = g.getTrackFormat(i)
+                        val codec = f.sampleMimeType?.substringAfter("/")?.uppercase().orEmpty()
+                        aud = "${f.language?.uppercase() ?: "AUD"} $codec".trim().take(12)
+                    }
+                }
+            } else if (g.type == C.TRACK_TYPE_TEXT && g.isSelected && !subsDisabled) {
+                for (i in 0 until g.length) {
+                    if (g.isTrackSelected(i)) {
+                        val f = g.getTrackFormat(i)
+                        sub = (f.label ?: f.language?.uppercase() ?: "자막").take(10)
+                    }
+                }
+            }
+        }
+        audioLabel.value = aud
+        subLabel.value = sub
+    }
+
+    private fun cycleTrack(type: Int) {
+        val p = exoPlayer ?: return
+        val groups = p.currentTracks.groups.filter { it.type == type }
+        val flat = groups.flatMap { g -> (0 until g.length).map { g to it } }
+        if (flat.isEmpty()) return
+        val cur = flat.indexOfFirst { (g, i) -> g.isTrackSelected(i) }
+        if (type == C.TRACK_TYPE_TEXT && cur == flat.lastIndex && !subsDisabled) {
+            subsDisabled = true
+            p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
+            updateLabels(p.currentTracks)
+            return
+        }
+        val next = if (subsDisabled || cur < 0) 0 else (cur + 1) % flat.size
+        if (type == C.TRACK_TYPE_TEXT) subsDisabled = false
+        val (g, idx) = flat[next]
+        p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+            .setTrackTypeDisabled(type, false)
+            .setOverrideForType(TrackSelectionOverride(g.mediaTrackGroup, listOf(idx)))
+            .build()
+        updateLabels(p.currentTracks)
+    }
+
+    private fun openExternalPlayer() {
+        val pb = playback ?: return
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(Uri.parse(pb.streamUrl), "video/*")
+            putExtra("title", pb.title)
+        }
+        runCatching { startActivity(Intent.createChooser(intent, "외부 VR 플레이어 선택")) }
+    }
+
     private fun switchToVr() {
         val pb = playback ?: return
         val pos = exoPlayer?.currentPosition ?: pb.startPositionMs
-        val updated = pb.copy(startPositionMs = pos)
         startActivity(Intent(this, VrPlayerActivity::class.java).apply {
-            putExtra(MainActivity.EXTRA_PLAYBACK_JSON, json.encodeToString(updated))
+            putExtra(MainActivity.EXTRA_PLAYBACK_JSON, json.encodeToString(pb.copy(startPositionMs = pos)))
         })
         finish()
     }

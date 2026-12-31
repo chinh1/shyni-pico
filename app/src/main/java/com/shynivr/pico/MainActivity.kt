@@ -1,6 +1,7 @@
 package com.shynivr.pico
 
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -101,6 +102,7 @@ class MainActivity : ComponentActivity() {
                     vm = vm,
                     onLaunchVr = { resolved -> launchVrPlayer(resolved) },
                     onLaunch2D = { resolved -> launch2DPlayer(resolved) },
+                    onLaunchExternal = { resolved -> launchExternalPlayer(resolved) },
                     onExitApp = {
                         finishAndRemoveTask()
                         kotlin.system.exitProcess(0)
@@ -124,6 +126,19 @@ class MainActivity : ComponentActivity() {
         startActivity(intent)
     }
 
+    private fun launchExternalPlayer(resolved: ResolvedPlayback) {
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(Uri.parse(resolved.streamUrl), "video/*")
+            putExtra("title", resolved.title)
+            val subUrls = resolved.subtitles.mapNotNull { it.url }.map { Uri.parse(it) }.toTypedArray()
+            if (subUrls.isNotEmpty()) {
+                putExtra("subs", subUrls)
+            }
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { startActivity(Intent.createChooser(intent, "외부 VR 플레이어 선택 (4XVR 등)")) }
+    }
+
     companion object {
         const val EXTRA_PLAYBACK_JSON = "extra_playback_json"
     }
@@ -135,6 +150,7 @@ private fun ShyniPanelApp(
     vm: MainViewModel,
     onLaunchVr: (ResolvedPlayback) -> Unit,
     onLaunch2D: (ResolvedPlayback) -> Unit,
+    onLaunchExternal: (ResolvedPlayback) -> Unit,
     onExitApp: () -> Unit
 ) {
     Surface(modifier = Modifier.fillMaxSize(), color = CinemaColors.Background) {
@@ -212,7 +228,8 @@ private fun ShyniPanelApp(
             onDismiss = vm::closeItem,
             onSelectSeason = vm::selectSeason,
             onPlayVr = { target -> vm.resolveAndLaunch(target, onLaunchVr) },
-            onPlay2D = { target -> vm.resolveAndLaunch(target, onLaunch2D) }
+            onPlay2D = { target -> vm.resolveAndLaunch(target, onLaunch2D) },
+            onPlayExternal = { target -> vm.resolveAndLaunch(target, onLaunchExternal) }
         )
     }
 
@@ -629,9 +646,9 @@ private fun SettingsScreen(
                     }
                 }
                 Text("화면 거리: ${String.format("%.1f", distance)} m", color = CinemaColors.TextPrimary, fontSize = 14.sp)
-                Slider(value = distance, onValueChange = { distance = it }, valueRange = 1.4f..7.0f)
-                Text("화면 크기: ${String.format("%.1f", scale)}x", color = CinemaColors.TextPrimary, fontSize = 14.sp)
-                Slider(value = scale, onValueChange = { scale = it }, valueRange = 0.6f..2.0f)
+                Slider(value = distance, onValueChange = { distance = it }, valueRange = 1.0f..10.0f)
+                Text("화면 크기: ${String.format("%.2f", scale)}x", color = CinemaColors.TextPrimary, fontSize = 14.sp)
+                Slider(value = scale, onValueChange = { scale = it }, valueRange = 0.4f..3.5f)
                 Text("곡률: ${String.format("%.0f", curve * 100)}%", color = CinemaColors.TextPrimary, fontSize = 14.sp)
                 Slider(value = curve, onValueChange = { curve = it }, valueRange = 0.0f..1.0f)
                 Button(onClick = {
@@ -752,7 +769,8 @@ private fun ItemDetailDialog(
     onDismiss: () -> Unit,
     onSelectSeason: (Int) -> Unit,
     onPlayVr: (MediaItem) -> Unit,
-    onPlay2D: (MediaItem) -> Unit
+    onPlay2D: (MediaItem) -> Unit,
+    onPlayExternal: (MediaItem) -> Unit
 ) {
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(
@@ -808,7 +826,13 @@ private fun ItemDetailDialog(
                                     onClick = { onPlay2D(item) },
                                     modifier = Modifier.height(50.dp)
                                 ) {
-                                    Text("2D 창 재생", fontSize = 15.sp)
+                                    Text("2D 창", fontSize = 15.sp)
+                                }
+                                OutlinedButton(
+                                    onClick = { onPlayExternal(item) },
+                                    modifier = Modifier.height(50.dp)
+                                ) {
+                                    Text("외부앱 (4XVR 등)", fontSize = 14.sp)
                                 }
                             }
                         }
@@ -864,6 +888,10 @@ private fun ItemDetailDialog(
                                     Spacer(Modifier.width(8.dp))
                                     OutlinedButton(onClick = { onPlay2D(ep) }, modifier = Modifier.height(42.dp)) {
                                         Text("2D")
+                                    }
+                                    Spacer(Modifier.width(6.dp))
+                                    OutlinedButton(onClick = { onPlayExternal(ep) }, modifier = Modifier.height(42.dp)) {
+                                        Text("외부")
                                     }
                                 }
                             }
