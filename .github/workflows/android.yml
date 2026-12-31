@@ -45,8 +45,8 @@ jobs:
           KEYSTORE_PASSWORD: ${{ secrets.SHYNI_KEYSTORE_PASSWORD }}
         run: |
           if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASSWORD" ]; then
-            echo "$KEYSTORE_B64" | base64 -d -i > "$RUNNER_TEMP/release.jks"
-            echo "SHYNI_KEYSTORE_FILE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+            echo "$KEYSTORE_B64" | base64 -d -i > "$RUNNER_TEMP/release.p12"
+            echo "SHYNI_KEYSTORE_FILE=$RUNNER_TEMP/release.p12" >> "$GITHUB_ENV"
             echo "::notice::Using stable release keystore from repository secrets."
           else
             echo "::notice::SHYNI_KEYSTORE_B64 secret not set; falling back to debug signing key."

@@ -100,7 +100,11 @@ class MainActivity : ComponentActivity() {
                     state = state,
                     vm = vm,
                     onLaunchVr = { resolved -> launchVrPlayer(resolved) },
-                    onLaunch2D = { resolved -> launch2DPlayer(resolved) }
+                    onLaunch2D = { resolved -> launch2DPlayer(resolved) },
+                    onExitApp = {
+                        finishAndRemoveTask()
+                        kotlin.system.exitProcess(0)
+                    }
                 )
             }
         }
@@ -130,11 +134,12 @@ private fun ShyniPanelApp(
     state: MainUiState,
     vm: MainViewModel,
     onLaunchVr: (ResolvedPlayback) -> Unit,
-    onLaunch2D: (ResolvedPlayback) -> Unit
+    onLaunch2D: (ResolvedPlayback) -> Unit,
+    onExitApp: () -> Unit
 ) {
     Surface(modifier = Modifier.fillMaxSize(), color = CinemaColors.Background) {
         Column(modifier = Modifier.fillMaxSize()) {
-            TopNavBar(state = state, onSelectTab = vm::selectTab, onRefresh = vm::refreshAll)
+            TopNavBar(state = state, onSelectTab = vm::selectTab, onRefresh = vm::refreshAll, onExitApp = onExitApp)
 
             // Status / Error banner
             if (!state.error.isNullOrBlank() || !state.statusMessage.isNullOrBlank()) {
@@ -247,7 +252,8 @@ private fun ShyniPanelApp(
 private fun TopNavBar(
     state: MainUiState,
     onSelectTab: (PanelTab) -> Unit,
-    onRefresh: () -> Unit
+    onRefresh: () -> Unit,
+    onExitApp: () -> Unit
 ) {
     Row(
         modifier = Modifier
@@ -303,6 +309,21 @@ private fun TopNavBar(
             IconButton(onClick = onRefresh) {
                 Icon(Icons.Default.Refresh, contentDescription = "새로고침", tint = CinemaColors.TextPrimary)
             }
+            Spacer(Modifier.width(6.dp))
+        }
+        Surface(
+            color = Color(0xFF4A1B20),
+            shape = RoundedCornerShape(10.dp),
+            border = BorderStroke(1.dp, CinemaColors.Danger),
+            modifier = Modifier.clickable { onExitApp() }
+        ) {
+            Text(
+                text = "종료",
+                color = Color(0xFFFFD0D0),
+                fontWeight = FontWeight.Bold,
+                fontSize = 14.sp,
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp)
+            )
         }
     }
 }

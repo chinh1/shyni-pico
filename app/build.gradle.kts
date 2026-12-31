@@ -40,6 +40,7 @@ android {
         if (!stableKeystore.isNullOrBlank() && !stableKeyPassword.isNullOrBlank()) {
             create("stable") {
                 storeFile = file(stableKeystore)
+                storeType = "PKCS12"
                 storePassword = stableKeyPassword
                 keyAlias = stableKeyAlias
                 keyPassword = stableKeyPassword
