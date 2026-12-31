@@ -263,7 +263,21 @@ private fun TopNavBar(
             fontWeight = FontWeight.ExtraBold,
             letterSpacing = 1.5.sp
         )
-        Spacer(Modifier.width(28.dp))
+        Spacer(Modifier.width(10.dp))
+        Surface(
+            color = CinemaColors.SurfaceHigh,
+            shape = RoundedCornerShape(6.dp),
+            border = BorderStroke(1.dp, CinemaColors.Border)
+        ) {
+            Text(
+                text = "v${BuildConfig.VERSION_NAME}",
+                color = CinemaColors.AccentWarm,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+            )
+        }
+        Spacer(Modifier.width(20.dp))
 
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.weight(1f)) {
             PanelTab.entries.forEach { tab ->
