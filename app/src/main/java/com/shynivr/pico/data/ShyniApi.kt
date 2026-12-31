@@ -233,7 +233,9 @@ object ShyniApi {
             val s = arr.optJSONObject(i) ?: continue
             val presetKey = firstString(s, "preset_key", "key").orEmpty().lowercase()
             if (presetKey in skipPresets) continue
-            val title = firstString(s, "title", "name", "label") ?: presetKey.ifEmpty { continue }
+            val rawTitle = firstString(s, "title", "name", "label") ?: presetKey
+            if (rawTitle.isEmpty()) continue
+            val title = rawTitle
             val sType = firstString(s, "type", "kind", "media_type").orEmpty().lowercase()
             if (sType in setOf("music", "album", "albums", "track", "tracks", "artist", "artists", "book", "books", "audiobook", "audiobooks", "playlist", "playlists")) {
                 continue
