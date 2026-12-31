@@ -3,7 +3,9 @@ package com.shynivr.pico.ui.panel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.shynivr.pico.data.ApiException
+import com.shynivr.pico.data.AppUpdater
 import com.shynivr.pico.data.HomeSection
+import com.shynivr.pico.data.UpdateInfo
 import com.shynivr.pico.data.LibraryInfo
 import com.shynivr.pico.data.MediaItem
 import com.shynivr.pico.data.PrefsStore
@@ -48,7 +50,11 @@ data class MainUiState(
     val totpChallenge: String? = null,
     val totpMessage: String = "",
     val vrPrefs: VrPreferences = VrPreferences(),
-    val diagnosticText: String = ""
+    val diagnosticText: String = "",
+    val updateInfo: UpdateInfo? = null,
+    val checkingUpdate: Boolean = false,
+    val updateProgress: Float? = null,
+    val updateStatus: String? = null
 )
 
 class MainViewModel : ViewModel() {
@@ -61,6 +67,7 @@ class MainViewModel : ViewModel() {
         } else {
             _state.update { it.copy(tab = PanelTab.SETTINGS) }
         }
+        checkForUpdate(silent = true)
     }
 
     fun selectTab(tab: PanelTab) {
@@ -274,6 +281,49 @@ class MainViewModel : ViewModel() {
             _state.update { it.copy(loading = true, error = null) }
             val report = ShyniApi.runDiagnostics()
             _state.update { it.copy(loading = false, diagnosticText = report) }
+        }
+    }
+
+    fun checkForUpdate(silent: Boolean = false) {
+        viewModelScope.launch {
+            if (!silent) _state.update { it.copy(checkingUpdate = true, updateStatus = null) }
+            runCatching { AppUpdater.checkLatest() }
+                .onSuccess { info ->
+                    val status = when {
+                        info.hasUpdate -> "새 버전 v${info.versionName} 사용 가능!"
+                        !silent -> "최신 버전(v${info.versionName})을 사용 중입니다."
+                        else -> null
+                    }
+                    _state.update { it.copy(checkingUpdate = false, updateInfo = info, updateStatus = status) }
+                }
+                .onFailure { e ->
+                    if (!silent) {
+                        _state.update { it.copy(checkingUpdate = false, updateStatus = "업데이트 확인 실패: ${e.message}") }
+                    }
+                }
+        }
+    }
+
+    fun startUpdateDownload(context: android.content.Context) {
+        val info = _state.value.updateInfo ?: return
+        if (_state.value.updateProgress != null) return
+        viewModelScope.launch {
+            _state.update { it.copy(updateProgress = 0f, updateStatus = "v${info.versionName} 다운로드 중...") }
+            runCatching {
+                val apk = AppUpdater.downloadApk(context, info) { p ->
+                    _state.update { it.copy(updateProgress = p) }
+                }
+                val started = AppUpdater.installApk(context, apk)
+                _state.update {
+                    it.copy(
+                        updateProgress = null,
+                        updateStatus = if (started) "설치 화면을 열었습니다. 완료 후 다시 실행하세요."
+                        else "'알 수 없는 앱 설치' 허용을 켠 뒤 다시 눌러 주세요."
+                    )
+                }
+            }.onFailure { e ->
+                _state.update { it.copy(updateProgress = null, updateStatus = "업데이트 실패: ${e.message}") }
+            }
         }
     }
 

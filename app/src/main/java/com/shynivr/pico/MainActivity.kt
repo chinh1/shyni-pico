@@ -152,9 +152,16 @@ private fun ShyniPanelApp(
     onLaunchExternal: (ResolvedPlayback) -> Unit,
     onExitApp: () -> Unit
 ) {
+    val context = androidx.compose.ui.platform.LocalContext.current
     Surface(modifier = Modifier.fillMaxSize(), color = CinemaColors.Background) {
         Column(modifier = Modifier.fillMaxSize()) {
-            TopNavBar(state = state, onSelectTab = vm::selectTab, onRefresh = vm::refreshAll, onExitApp = onExitApp)
+            TopNavBar(
+                state = state,
+                onSelectTab = vm::selectTab,
+                onRefresh = vm::refreshAll,
+                onUpdateClick = { vm.startUpdateDownload(context) },
+                onExitApp = onExitApp
+            )
 
             // Status / Error banner
             if (!state.error.isNullOrBlank() || !state.statusMessage.isNullOrBlank()) {
@@ -269,6 +276,7 @@ private fun TopNavBar(
     state: MainUiState,
     onSelectTab: (PanelTab) -> Unit,
     onRefresh: () -> Unit,
+    onUpdateClick: () -> Unit,
     onExitApp: () -> Unit
 ) {
     Row(
@@ -321,6 +329,25 @@ private fun TopNavBar(
             }
         }
 
+        val upd = state.updateInfo
+        if (upd != null && upd.hasUpdate) {
+            Surface(
+                color = Color(0xFF1A432E),
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, CinemaColors.Success),
+                modifier = Modifier.clickable { onUpdateClick() }
+            ) {
+                val pct = state.updateProgress?.let { "${(it * 100).toInt()}%" }
+                Text(
+                    text = if (pct != null) "받는 중 $pct" else "업데이트 v${upd.versionName}",
+                    color = Color(0xFFB9F6CA),
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 13.sp,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+        }
         if (state.loggedIn) {
             IconButton(onClick = onRefresh) {
                 Icon(Icons.Default.Refresh, contentDescription = "새로고침", tint = CinemaColors.TextPrimary)
@@ -442,7 +469,26 @@ private fun LibrariesScreen(
                         fontSize = 16.sp
                     )
                     Spacer(Modifier.height(12.dp))
-                    if (state.loggedIn) {
+                    val upd = state.updateInfo
+        if (upd != null && upd.hasUpdate) {
+            Surface(
+                color = Color(0xFF1A432E),
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, CinemaColors.Success),
+                modifier = Modifier.clickable { onUpdateClick() }
+            ) {
+                val pct = state.updateProgress?.let { "${(it * 100).toInt()}%" }
+                Text(
+                    text = if (pct != null) "받는 중 $pct" else "업데이트 v${upd.versionName}",
+                    color = Color(0xFFB9F6CA),
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 13.sp,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+        }
+        if (state.loggedIn) {
                         Button(onClick = { onSelectLib(com.shynivr.pico.data.LibraryInfo(id = -999, name = "__DIAG__", type = "diag")) }) {
                             Text("응답 진단 보기")
                         }
@@ -574,7 +620,26 @@ private fun SettingsScreen(
                     ) {
                         Text("연결 및 로그인", fontWeight = FontWeight.Bold)
                     }
-                    if (state.loggedIn) {
+                    val upd = state.updateInfo
+        if (upd != null && upd.hasUpdate) {
+            Surface(
+                color = Color(0xFF1A432E),
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, CinemaColors.Success),
+                modifier = Modifier.clickable { onUpdateClick() }
+            ) {
+                val pct = state.updateProgress?.let { "${(it * 100).toInt()}%" }
+                Text(
+                    text = if (pct != null) "받는 중 $pct" else "업데이트 v${upd.versionName}",
+                    color = Color(0xFFB9F6CA),
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 13.sp,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+        }
+        if (state.loggedIn) {
                         OutlinedButton(onClick = vm::logout, modifier = Modifier.height(48.dp)) {
                             Text("로그아웃")
                         }
@@ -746,6 +811,51 @@ private fun SettingsScreen(
                         pinnedAct = ""
                     }) {
                         Text("고정 해제 (자동 감지)", color = CinemaColors.TextSecondary)
+                    }
+                }
+            }
+        }
+
+        // App update card (in-app GitHub Releases updater)
+        Surface(
+            color = CinemaColors.Surface,
+            shape = RoundedCornerShape(14.dp),
+            border = BorderStroke(1.dp, CinemaColors.Border),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("앱 업데이트", color = CinemaColors.TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                Text(
+                    "현재 버전: v${BuildConfig.VERSION_NAME}",
+                    color = CinemaColors.TextSecondary,
+                    fontSize = 13.sp
+                )
+                state.updateStatus?.let { st ->
+                    Text(st, color = CinemaColors.Accent, fontSize = 13.sp)
+                }
+                state.updateProgress?.let { p ->
+                    LinearProgressIndicator(
+                        progress = { p },
+                        color = CinemaColors.Success,
+                        modifier = Modifier.fillMaxWidth().height(6.dp)
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedButton(
+                        onClick = { vm.checkForUpdate(silent = false) },
+                        enabled = !state.checkingUpdate && state.updateProgress == null
+                    ) {
+                        Text(if (state.checkingUpdate) "확인 중..." else "업데이트 확인")
+                    }
+                    val upd = state.updateInfo
+                    if (upd != null && upd.hasUpdate) {
+                        Button(
+                            onClick = { vm.startUpdateDownload(context) },
+                            enabled = state.updateProgress == null,
+                            colors = ButtonDefaults.buttonColors(containerColor = CinemaColors.Success)
+                        ) {
+                            Text("v${upd.versionName} 바로 설치", color = Color(0xFF062012), fontWeight = FontWeight.Bold)
+                        }
                     }
                 }
             }
