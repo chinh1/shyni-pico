@@ -469,26 +469,7 @@ private fun LibrariesScreen(
                         fontSize = 16.sp
                     )
                     Spacer(Modifier.height(12.dp))
-                    val upd = state.updateInfo
-        if (upd != null && upd.hasUpdate) {
-            Surface(
-                color = Color(0xFF1A432E),
-                shape = RoundedCornerShape(10.dp),
-                border = BorderStroke(1.dp, CinemaColors.Success),
-                modifier = Modifier.clickable { onUpdateClick() }
-            ) {
-                val pct = state.updateProgress?.let { "${(it * 100).toInt()}%" }
-                Text(
-                    text = if (pct != null) "받는 중 $pct" else "업데이트 v${upd.versionName}",
-                    color = Color(0xFFB9F6CA),
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 13.sp,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
-                )
-            }
-            Spacer(Modifier.width(8.dp))
-        }
-        if (state.loggedIn) {
+                    if (state.loggedIn) {
                         Button(onClick = { onSelectLib(com.shynivr.pico.data.LibraryInfo(id = -999, name = "__DIAG__", type = "diag")) }) {
                             Text("응답 진단 보기")
                         }
@@ -620,26 +601,7 @@ private fun SettingsScreen(
                     ) {
                         Text("연결 및 로그인", fontWeight = FontWeight.Bold)
                     }
-                    val upd = state.updateInfo
-        if (upd != null && upd.hasUpdate) {
-            Surface(
-                color = Color(0xFF1A432E),
-                shape = RoundedCornerShape(10.dp),
-                border = BorderStroke(1.dp, CinemaColors.Success),
-                modifier = Modifier.clickable { onUpdateClick() }
-            ) {
-                val pct = state.updateProgress?.let { "${(it * 100).toInt()}%" }
-                Text(
-                    text = if (pct != null) "받는 중 $pct" else "업데이트 v${upd.versionName}",
-                    color = Color(0xFFB9F6CA),
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 13.sp,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
-                )
-            }
-            Spacer(Modifier.width(8.dp))
-        }
-        if (state.loggedIn) {
+                    if (state.loggedIn) {
                         OutlinedButton(onClick = vm::logout, modifier = Modifier.height(48.dp)) {
                             Text("로그아웃")
                         }
