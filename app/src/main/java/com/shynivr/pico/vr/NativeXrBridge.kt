@@ -1,0 +1,89 @@
+package com.shynivr.pico.vr
+
+import android.app.Activity
+import android.graphics.Bitmap
+
+/**
+ * JNI bridge to the native C++ OpenXR / OpenGL ES 3.0 renderer (`libshynivr_xr.so`).
+ * All `on*` callbacks are invoked from the native OpenXR render thread.
+ */
+class NativeXrBridge(
+    private val listener: Listener
+) {
+    interface Listener {
+        fun onCreateVideoSurface(textureId: Int)
+        fun onUpdateVideoFrame()
+        fun onPanelPointer(u: Float, v: Float, hovered: Boolean, clicked: Boolean)
+        fun onControllerAction(action: Int)
+        fun onXrInitFailed(reason: String)
+    }
+
+    fun start(activity: Activity): Boolean = nativeStart(activity)
+    fun stop() = nativeStop()
+
+    fun setConfig(
+        projection: Int,
+        stereo: Int,
+        distance: Float,
+        scale: Float,
+        heightOffset: Float,
+        curvature: Float,
+        cinemaDim: Float,
+        panelVisible: Boolean
+    ) = nativeSetConfig(projection, stereo, distance, scale, heightOffset, curvature, cinemaDim, panelVisible)
+
+    fun setVideoAspect(aspect: Float) = nativeSetVideoAspect(aspect)
+    fun setVideoTexMatrix(matrix: FloatArray) = nativeSetVideoTexMatrix(matrix)
+    fun recenter() = nativeRecenter()
+    fun uploadPanelBitmap(bitmap: Bitmap) = nativeUploadPanelBitmap(bitmap)
+    fun uploadSubtitleBitmap(bitmap: Bitmap) = nativeUploadSubtitleBitmap(bitmap)
+
+    // Called from native C++
+    @Suppress("unused")
+    fun onCreateVideoSurface(textureId: Int) = listener.onCreateVideoSurface(textureId)
+
+    @Suppress("unused")
+    fun onUpdateVideoFrame() = listener.onUpdateVideoFrame()
+
+    @Suppress("unused")
+    fun onPanelPointer(u: Float, v: Float, hovered: Boolean, clicked: Boolean) =
+        listener.onPanelPointer(u, v, hovered, clicked)
+
+    @Suppress("unused")
+    fun onControllerAction(action: Int) = listener.onControllerAction(action)
+
+    @Suppress("unused")
+    fun onXrInitFailed(reason: String) = listener.onXrInitFailed(reason)
+
+    private external fun nativeStart(activity: Activity): Boolean
+    private external fun nativeStop()
+    private external fun nativeSetConfig(
+        projection: Int,
+        stereo: Int,
+        distance: Float,
+        scale: Float,
+        heightOffset: Float,
+        curvature: Float,
+        cinemaDim: Float,
+        panelVisible: Boolean
+    )
+    private external fun nativeSetVideoAspect(aspect: Float)
+    private external fun nativeSetVideoTexMatrix(matrix: FloatArray)
+    private external fun nativeRecenter()
+    private external fun nativeUploadPanelBitmap(bitmap: Bitmap)
+    private external fun nativeUploadSubtitleBitmap(bitmap: Bitmap)
+
+    companion object {
+        const val ACTION_PLAY_PAUSE = 1
+        const val ACTION_TOGGLE_PANEL = 2
+        const val ACTION_SEEK_BACK = 3
+        const val ACTION_SEEK_FORWARD = 4
+        const val ACTION_RECENTER = 5
+
+        val loaded: Boolean = runCatching {
+            System.loadLibrary("openxr_loader")
+            System.loadLibrary("shynivr_xr")
+            true
+        }.getOrDefault(false)
+    }
+}

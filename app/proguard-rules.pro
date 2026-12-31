@@ -1,0 +1,5 @@
+-keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
+-keep class com.shynivr.pico.vr.NativeXrBridge { *; }
+-keep class com.shynivr.pico.vr.VrPlayerActivity { *; }
+-keepclassmembers class kotlinx.serialization.** { *; }
+-dontwarn org.openxr.**

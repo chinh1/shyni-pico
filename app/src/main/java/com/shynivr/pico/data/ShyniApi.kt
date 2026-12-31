@@ -1,0 +1,654 @@
+package com.shynivr.pico.data
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.URLEncoder
+import java.util.concurrent.TimeUnit
+
+/**
+ * Clean Kotlin port of Shyni REST API tailored strictly for video libraries & VR playback.
+ * Uses the same auth, TOTP 2FA, Federation browse-token, stream-ticket and progress
+ * protocol as chinh1/Shyniamp.
+ */
+object ShyniApi {
+    private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+    private val loginMutex = Mutex()
+
+    val okHttp: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(45, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
+        .build()
+
+    private val fedTokens = mutableMapOf<String, Triple<String, Long, String>>() // key -> (token, expiresAtMs, base)
+    private var librariesCache: Pair<Long, List<LibraryInfo>>? = null
+    private const val LIB_CACHE_TTL_MS = 60_000L
+
+    fun resetSession() {
+        PrefsStore.authToken = ""
+        PrefsStore.authTokenOwner = ""
+        fedTokens.clear()
+        librariesCache = null
+    }
+
+    fun getCurrentToken(): String {
+        val owner = PrefsStore.currentOwnerKey
+        return if (PrefsStore.authTokenOwner == owner && PrefsStore.authToken.isNotBlank()) {
+            PrefsStore.authToken
+        } else ""
+    }
+
+    private fun absoluteUrl(originBase: String?, raw: String?): String? {
+        val s = raw?.trim().orEmpty()
+        if (s.isEmpty() || s.equals("null", ignoreCase = true)) return null
+        if (s.startsWith("http://") || s.startsWith("https://")) return s
+        val base = (originBase?.trim()?.trimEnd('/')?.takeIf { it.isNotEmpty() }) ?: PrefsStore.serverUrl
+        if (base.isEmpty()) return s
+        return if (s.startsWith("/")) "$base$s" else "$base/$s"
+    }
+
+    suspend fun ensureToken(): String {
+        val existing = getCurrentToken()
+        if (existing.isNotEmpty()) return existing
+        return login()
+    }
+
+    suspend fun login(totpCode: String? = null, challengeToken: String? = null): String =
+        loginMutex.withLock {
+            withContext(Dispatchers.IO) {
+                val base = PrefsStore.serverUrl
+                val user = PrefsStore.username
+                val pass = PrefsStore.password
+                if (base.isEmpty() || user.isEmpty()) {
+                    throw ApiException("설정 탭에서 샤이니 서버 주소와 계정을 먼저 입력해 주세요.")
+                }
+
+                if (!challengeToken.isNullOrBlank() && !totpCode.isNullOrBlank()) {
+                    return@withContext submitTotpInternal(base, user, challengeToken, totpCode)
+                }
+
+                val body = JSONObject().apply {
+                    put("username", user)
+                    put("password", pass)
+                    put("device_name", PrefsStore.deviceName)
+                    put("app_name", "shynivr")
+                }
+                val req = buildRequest("$base/auth/login", "POST", null, body.toString())
+                okHttp.newCall(req).execute().use { resp ->
+                    val text = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        throw parseError(text, resp.code, "/auth/login")
+                    }
+                    val json = JSONObject(text)
+                    val tok = firstString(json, "token", "access_token")
+                    if (!tok.isNullOrBlank()) {
+                        PrefsStore.authToken = tok
+                        PrefsStore.authTokenOwner = "$base".lowercase() + "\n$user"
+                        return@withContext tok
+                    }
+                    val challenge = firstString(json, "challenge_token")
+                    if (!challenge.isNullOrBlank()) {
+                        throw TotpRequiredException(challenge, "2단계 인증(TOTP) 6자리 번호를 입력해 주세요.")
+                    }
+                    throw ApiException("로그인 토큰을 받지 못했습니다.")
+                }
+            }
+        }
+
+    private fun submitTotpInternal(base: String, user: String, challengeToken: String, code: String): String {
+        val body = JSONObject().apply {
+            put("challenge_token", challengeToken)
+            put("code", code.trim())
+            put("trust_device", true)
+        }
+        val req = buildRequest("$base/auth/login/totp", "POST", null, body.toString())
+        okHttp.newCall(req).execute().use { resp ->
+            val text = resp.body?.string().orEmpty()
+            if (resp.code == 400) throw TotpWrongCodeException()
+            if (!resp.isSuccessful) throw parseError(text, resp.code, "/auth/login/totp")
+            val json = JSONObject(text)
+            val tok = firstString(json, "token", "access_token")
+                ?: throw ApiException("2단계 인증 응답이 올바르지 않습니다.")
+            PrefsStore.authToken = tok
+            PrefsStore.authTokenOwner = "$base".lowercase() + "\n$user"
+            return tok
+        }
+    }
+
+    suspend fun testConnection(profile: ServerProfile): String = withContext(Dispatchers.IO) {
+        val base = profile.trimmedUrl
+        if (base.isEmpty() || profile.username.isBlank()) {
+            throw ApiException("서버 주소와 아이디를 입력해 주세요.")
+        }
+        val body = JSONObject().apply {
+            put("username", profile.username.trim())
+            put("password", profile.password)
+            put("device_name", PrefsStore.deviceName)
+            put("app_name", "shynivr")
+        }
+        val req = buildRequest("$base/auth/login", "POST", null, body.toString())
+        okHttp.newCall(req).execute().use { resp ->
+            val text = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) throw parseError(text, resp.code, "/auth/login")
+            val json = JSONObject(text)
+            val tok = firstString(json, "token", "access_token")
+            if (!tok.isNullOrBlank()) {
+                PrefsStore.saveServer(profile)
+                PrefsStore.authToken = tok
+                PrefsStore.authTokenOwner = "${base.lowercase()}\n${profile.username.trim()}"
+                return@withContext "연결 성공 (로그인 완료)"
+            }
+            val ch = firstString(json, "challenge_token")
+            if (!ch.isNullOrBlank()) {
+                PrefsStore.saveServer(profile)
+                throw TotpRequiredException(ch, "2단계 인증(TOTP) 6자리 번호를 입력해 주세요.")
+            }
+            throw ApiException("서버 응답을 해석할 수 없습니다.")
+        }
+    }
+
+    suspend fun getLibraries(forceRefresh: Boolean = false): List<LibraryInfo> = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        if (!forceRefresh) {
+            librariesCache?.let { (ts, list) ->
+                if (now - ts < LIB_CACHE_TTL_MS) return@withContext list
+            }
+        }
+        val raw = runCatching { call("/libraries/federated") }
+            .getOrElse { call("/libraries") }
+        val arr = extractArray(raw, "libraries", "items", "data", "results")
+        val libs = mutableListOf<LibraryInfo>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val id = o.optInt("id", o.optInt("library_id", -1))
+            if (id < 0) continue
+            val name = firstString(o, "name", "title", "label") ?: "Library $id"
+            val type = firstString(o, "type", "kind", "library_type", "media_type") ?: "movies"
+            val remoteId = o.optInt("remote_server_id", -1).takeIf { it > 0 }
+                ?: o.optInt("server_id", -1).takeIf { it > 0 && o.optBoolean("is_remote", false) }
+            val remoteName = firstString(o, "remote_server_name", "server_name")
+            val baseUrl = firstString(o, "base_url", "peer_base_url", "server_url")?.trimEnd('/')
+            val count = o.optInt("item_count", o.optInt("count", 0))
+            libs += LibraryInfo(
+                id = id,
+                name = name,
+                type = type,
+                itemCount = count,
+                remoteServerId = remoteId,
+                remoteServerName = remoteName,
+                baseUrl = baseUrl
+            )
+        }
+        val videoLibs = libs.filter { it.isVideoLibrary }.ifEmpty { libs }
+        librariesCache = now to videoLibs
+        videoLibs
+    }
+
+    suspend fun getHomeSections(): List<HomeSection> = withContext(Dispatchers.IO) {
+        val raw = runCatching { call("/home/sections") }.getOrElse { return@withContext emptyList() }
+        val arr = extractArray(raw, "sections", "items", "data")
+        val sections = mutableListOf<HomeSection>()
+        for (i in 0 until arr.length()) {
+            val s = arr.optJSONObject(i) ?: continue
+            val title = firstString(s, "title", "name", "label") ?: continue
+            val sType = firstString(s, "type", "kind", "media_type").orEmpty().lowercase()
+            // Skip pure music/book/audiobook sections
+            if (sType in setOf("music", "album", "albums", "track", "tracks", "artist", "artists", "book", "books", "audiobook", "audiobooks", "playlist", "playlists")) {
+                continue
+            }
+            val itemsArr = s.optJSONArray("items") ?: s.optJSONArray("results") ?: continue
+            val items = mutableListOf<MediaItem>()
+            for (j in 0 until itemsArr.length()) {
+                val itemObj = itemsArr.optJSONObject(j) ?: continue
+                val kind = firstString(itemObj, "kind", "type", "media_type").orEmpty().lowercase()
+                if (kind in setOf("track", "album", "artist", "book", "comic", "audiobook", "music")) continue
+                val parsed = parseMediaItem(itemObj, itemObj.optInt("library_id", 0), null, null)
+                if (parsed != null) items += parsed
+            }
+            if (items.isNotEmpty()) {
+                sections += HomeSection(
+                    id = firstString(s, "id", "key") ?: "sec_$i",
+                    title = title,
+                    items = items
+                )
+            }
+        }
+        sections
+    }
+
+    suspend fun getLibraryItems(lib: LibraryInfo, limit: Int = 100, offset: Int = 0): List<MediaItem> =
+        withContext(Dispatchers.IO) {
+            val isShowLib = lib.type.lowercase() in setOf("show", "shows", "tv", "series", "anime")
+            val endpoint = if (isShowLib) {
+                "/libraries/${lib.id}/shows?limit=$limit&offset=$offset"
+            } else {
+                "/libraries/${lib.id}/movies?limit=$limit&offset=$offset"
+            }
+            val raw = runCatching { callFor(lib.ref, endpoint) }
+                .getOrElse {
+                    val fallback = if (isShowLib) "/libraries/${lib.id}/movies?limit=$limit&offset=$offset"
+                    else "/libraries/${lib.id}/shows?limit=$limit&offset=$offset"
+                    callFor(lib.ref, fallback)
+                }
+            val arr = extractArray(raw, "items", "movies", "shows", "results", "data")
+            val list = mutableListOf<MediaItem>()
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                parseMediaItem(o, lib.id, lib.remoteServerId, lib.baseUrl, defaultKind = if (isShowLib) "show" else "movie")?.let {
+                    list += it
+                }
+            }
+            list
+        }
+
+    suspend fun searchAll(query: String): List<MediaItem> = withContext(Dispatchers.IO) {
+        val q = query.trim()
+        if (q.isEmpty()) return@withContext emptyList()
+        val enc = URLEncoder.encode(q, "UTF-8")
+        val libs = getLibraries().filter { it.isVideoLibrary }
+        val results = mutableListOf<MediaItem>()
+        for (lib in libs) {
+            val raw = runCatching { callFor(lib.ref, "/libraries/${lib.id}/search?q=$enc&limit=40") }.getOrNull() ?: continue
+            val root = runCatching { JSONObject(raw) }.getOrNull()
+            val buckets = mutableListOf<JSONArray>()
+            if (root != null) {
+                for (key in listOf("movies", "shows", "episodes", "videos", "items", "results", "data")) {
+                    root.optJSONArray(key)?.let { buckets += it }
+                }
+            } else {
+                runCatching { JSONArray(raw) }.getOrNull()?.let { buckets += it }
+            }
+            for (arr in buckets) {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val kind = firstString(o, "kind", "type", "media_type").orEmpty().lowercase()
+                    if (kind in setOf("track", "album", "artist", "book", "comic", "audiobook")) continue
+                    parseMediaItem(o, lib.id, lib.remoteServerId, lib.baseUrl)?.let { results += it }
+                }
+            }
+        }
+        results.distinctBy { "${it.libraryId}:${it.kind}:${it.id}" }
+    }
+
+    suspend fun getMovieDetail(item: MediaItem): MediaItem = withContext(Dispatchers.IO) {
+        val raw = runCatching { callFor(item.ref, "/libraries/${item.libraryId}/movies/${item.id}") }.getOrNull()
+            ?: return@withContext item
+        val o = runCatching { JSONObject(raw) }.getOrNull() ?: return@withContext item
+        parseMediaItem(o, item.libraryId, item.remoteServerId, item.remoteBaseUrl, defaultKind = "movie") ?: item
+    }
+
+    suspend fun getSeasons(show: MediaItem): List<SeasonInfo> = withContext(Dispatchers.IO) {
+        val raw = runCatching { callFor(show.ref, "/libraries/${show.libraryId}/shows/${show.id}/seasons") }
+            .getOrElse { return@withContext emptyList() }
+        val arr = extractArray(raw, "seasons", "items", "data")
+        val list = mutableListOf<SeasonInfo>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val id = o.optInt("id", o.optInt("season_id", -1))
+            if (id < 0) continue
+            val num = o.optInt("season_number", o.optInt("number", o.optInt("index", i + 1)))
+            val title = firstString(o, "title", "name") ?: "시즌 $num"
+            val count = o.optInt("episode_count", o.optInt("count", 0))
+            val poster = absoluteUrl(show.remoteBaseUrl, firstString(o, "poster_url", "poster", "thumb", "image"))
+            list += SeasonInfo(id = id, seasonNumber = num, title = title, episodeCount = count, posterUrl = poster)
+        }
+        list.sortedBy { it.seasonNumber }
+    }
+
+    suspend fun getEpisodes(show: MediaItem, seasonId: Int? = null): List<MediaItem> = withContext(Dispatchers.IO) {
+        val path = if (seasonId != null) {
+            "/libraries/${show.libraryId}/shows/${show.id}/seasons/$seasonId/episodes"
+        } else {
+            "/libraries/${show.libraryId}/shows/${show.id}/episodes"
+        }
+        val raw = runCatching { callFor(show.ref, path) }.getOrElse { return@withContext emptyList() }
+        val arr = extractArray(raw, "episodes", "items", "data")
+        val list = mutableListOf<MediaItem>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            parseMediaItem(o, show.libraryId, show.remoteServerId, show.remoteBaseUrl, defaultKind = "episode")?.let {
+                list += it.copy(showId = show.id)
+            }
+        }
+        list.sortedWith(compareBy({ it.seasonNumber ?: 0 }, { it.episodeNumber ?: 0 }, { it.id }))
+    }
+
+    suspend fun resolvePlayback(item: MediaItem): ResolvedPlayback = withContext(Dispatchers.IO) {
+        val base = if (item.ref.isRemote) peerBase(item.ref) else PrefsStore.serverUrl
+        val tok = if (item.ref.isRemote) fedBrowseToken(item.ref) else ensureToken()
+        val headers = mapOf(
+            "Authorization" to "Bearer $tok",
+            "X-Device-Id" to PrefsStore.deviceId
+        )
+
+        // 1. Resolve primary partId & filename
+        var partId = item.partId
+        var filename = item.filename
+        var durationSec = item.durationSec
+        if (partId == null || partId <= 0) {
+            val ppRaw = runCatching { callFor(item.ref, "/libraries/${item.libraryId}/items/${item.id}/primary_part") }.getOrNull()
+            if (ppRaw != null) {
+                val pp = runCatching { JSONObject(ppRaw) }.getOrNull()
+                if (pp != null) {
+                    partId = pp.optInt("part_id", pp.optInt("id", -1)).takeIf { it > 0 }
+                    if (filename.isNullOrBlank()) filename = firstString(pp, "file", "filename", "path", "name")
+                    if (durationSec <= 0.0) {
+                        durationSec = firstDouble(pp, "duration", "duration_sec", "duration_seconds")
+                            ?: ((firstDouble(pp, "duration_ms") ?: 0.0) / 1000.0)
+                    }
+                }
+            }
+        }
+        val resolvedPartId = partId ?: item.id
+
+        // 2. Request stream ticket (preferred) or fall back to direct stream endpoint
+        var streamUrl: String? = null
+        val ticketRaw = runCatching {
+            callFor(item.ref, "/stream-ticket/$resolvedPartId", method = "POST")
+        }.getOrNull()
+        if (ticketRaw != null) {
+            val tj = runCatching { JSONObject(ticketRaw) }.getOrNull()
+            if (tj != null) {
+                val directUrl = firstString(tj, "stream_url", "url", "playback_url")
+                val ticket = firstString(tj, "stream_ticket", "ticket")
+                streamUrl = when {
+                    !directUrl.isNullOrBlank() -> absoluteUrl(base, directUrl)
+                    !ticket.isNullOrBlank() -> "$base/stream/$resolvedPartId?ticket=${URLEncoder.encode(ticket, "UTF-8")}"
+                    else -> null
+                }
+            }
+        }
+        if (streamUrl.isNullOrBlank()) {
+            streamUrl = "$base/stream/$resolvedPartId"
+        }
+
+        // 3. Load external / embedded subtitle list
+        val subtitles = loadSubtitles(item.ref, base, resolvedPartId, tok)
+
+        // 4. Auto-detect VR projection / stereo mode from title & filename
+        val (proj, stereo) = VrDetector.detect(item.title, filename)
+
+        ResolvedPlayback(
+            streamUrl = streamUrl,
+            headers = headers,
+            partId = resolvedPartId,
+            itemId = item.id,
+            libraryId = item.libraryId,
+            title = item.title,
+            filename = filename,
+            startPositionMs = (item.progressSec * 1000.0).toLong().coerceAtLeast(0L),
+            durationMs = (durationSec * 1000.0).toLong().coerceAtLeast(0L),
+            subtitles = subtitles,
+            serverBaseUrl = base,
+            authToken = tok,
+            deviceId = PrefsStore.deviceId,
+            isRemote = item.ref.isRemote,
+            detectedProjection = proj,
+            detectedStereo = stereo
+        )
+    }
+
+    private fun loadSubtitles(ref: LibRef, base: String, partId: Int, tok: String): List<SubtitleTrack> {
+        val raw = runCatching { callForBlocking(ref, "/subtitles/$partId") }.getOrNull() ?: return emptyList()
+        val arr = extractArray(raw, "subtitles", "tracks", "items", "data")
+        val list = mutableListOf<SubtitleTrack>()
+        val encTok = URLEncoder.encode(tok, "UTF-8")
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val id = firstString(o, "id", "subtitle_id") ?: "$i"
+            val lang = firstString(o, "language", "lang")
+            val format = firstString(o, "format", "codec", "ext")?.lowercase()
+            val label = firstString(o, "title", "label", "name")
+                ?: listOfNotNull(lang?.uppercase(), format?.uppercase()).joinToString(" · ").ifEmpty { "자막 ${i + 1}" }
+            val rawUrl = firstString(o, "url", "raw_url", "download_url")
+            val isExt = o.optBoolean("is_external", rawUrl != null)
+            val streamIdx = o.optInt("stream_index", -1).takeIf { it >= 0 }
+            val finalUrl = when {
+                !rawUrl.isNullOrBlank() -> absoluteUrl(base, rawUrl)
+                streamIdx != null -> "$base/subtitles/track/$partId/$streamIdx?format=vtt&ticket=$encTok"
+                else -> "$base/subtitles/raw/$partId/$id?ticket=$encTok"
+            }
+            list += SubtitleTrack(
+                id = id,
+                label = label,
+                language = lang,
+                format = format,
+                url = finalUrl,
+                isExternal = isExt,
+                streamIndex = streamIdx
+            )
+        }
+        return list
+    }
+
+    /**
+     * Reports playback progress using explicit credentials so it also works
+     * cleanly from the isolated :vr player process.
+     */
+    suspend fun reportProgress(
+        serverBaseUrl: String,
+        authToken: String,
+        deviceId: String,
+        itemId: Int,
+        libraryId: Int,
+        partId: Int?,
+        positionMs: Long,
+        durationMs: Long,
+        state: String // "playing", "paused", "stopped"
+    ) = withContext(Dispatchers.IO) {
+        if (serverBaseUrl.isBlank() || authToken.isBlank() || itemId <= 0) return@withContext
+        val body = JSONObject().apply {
+            put("item_id", itemId)
+            put("library_id", libraryId)
+            if (partId != null && partId > 0) put("part_id", partId)
+            put("position_ms", positionMs.coerceAtLeast(0L))
+            put("position_seconds", positionMs.coerceAtLeast(0L) / 1000.0)
+            if (durationMs > 0L) {
+                put("duration_ms", durationMs)
+                put("duration_seconds", durationMs / 1000.0)
+            }
+            put("state", state)
+        }
+        val req = Request.Builder()
+            .url("${serverBaseUrl.trimEnd('/')}/playback/progress")
+            .addHeader("Authorization", "Bearer $authToken")
+            .addHeader("X-Device-Id", deviceId)
+            .post(body.toString().toRequestBody(jsonMediaType))
+            .build()
+        runCatching { okHttp.newCall(req).execute().close() }
+    }
+
+    // ---- Internal HTTP / Federation helpers ----
+
+    private fun buildRequest(url: String, method: String, token: String?, bodyJson: String?): Request {
+        val builder = Request.Builder()
+            .url(url)
+            .addHeader("X-Device-Id", PrefsStore.deviceId)
+        if (!token.isNullOrBlank()) {
+            builder.addHeader("Authorization", "Bearer $token")
+        }
+        when (method.uppercase()) {
+            "GET" -> builder.get()
+            "DELETE" -> builder.delete()
+            else -> builder.method(method.uppercase(), (bodyJson ?: "{}").toRequestBody(jsonMediaType))
+        }
+        return builder.build()
+    }
+
+    private fun fedBrowseToken(ref: LibRef, force: Boolean = false): String {
+        val serverId = ref.remoteServerId ?: return getCurrentToken()
+        val key = "$serverId:${ref.lib}"
+        val now = System.currentTimeMillis()
+        if (!force) {
+            fedTokens[key]?.let { (tok, exp, _) ->
+                if (exp - 60_000L > now) return tok
+            }
+        }
+        val raw = call("/federation/servers/$serverId/browse-token?library_id=${ref.lib}", method = "POST")
+        val j = JSONObject(raw)
+        val tok = firstString(j, "token", "browse_token", "access_token")
+            ?: throw ApiException("원격 서버 토큰을 받지 못했습니다.")
+        val expIn = firstDouble(j, "expires_in")
+        val expMs = if (expIn != null) now + (expIn * 1000.0).toLong().coerceAtMost(43_200_000L)
+        else now + 39_600_000L
+        val base = ref.baseUrl?.trimEnd('/') ?: firstString(j, "base_url", "peer_base_url")?.trimEnd('/').orEmpty()
+        fedTokens[key] = Triple(tok, expMs, base)
+        return tok
+    }
+
+    private fun peerBase(ref: LibRef): String {
+        ref.baseUrl?.trimEnd('/')?.takeIf { it.isNotEmpty() }?.let { return it }
+        val key = "${ref.remoteServerId}:${ref.lib}"
+        fedTokens[key]?.third?.takeIf { it.isNotEmpty() }?.let { return it }
+        fedBrowseToken(ref)
+        return fedTokens[key]?.third?.takeIf { it.isNotEmpty() } ?: PrefsStore.serverUrl
+    }
+
+    private fun call(path: String, method: String = "GET", bodyJson: String? = null, retryAuth: Boolean = true): String {
+        val base = PrefsStore.serverUrl
+        if (base.isEmpty()) throw ApiException("설정 탭에서 샤이니 서버를 먼저 등록해 주세요.")
+        val tok = getCurrentToken()
+        if (tok.isEmpty()) throw ApiException("로그인이 필요합니다. 설정 탭에서 연결해 주세요.", 401)
+        val url = if (path.startsWith("http")) path else "$base$path"
+        val req = buildRequest(url, method, tok, bodyJson)
+        okHttp.newCall(req).execute().use { resp ->
+            val text = resp.body?.string().orEmpty()
+            if (resp.code == 401 && retryAuth) {
+                PrefsStore.authToken = ""
+                // Synchronous retry only if password login works without TOTP
+                val reloginOk = runCatching {
+                    val lb = JSONObject().apply {
+                        put("username", PrefsStore.username)
+                        put("password", PrefsStore.password)
+                        put("device_name", PrefsStore.deviceName)
+                        put("app_name", "shynivr")
+                    }
+                    val lr = buildRequest("$base/auth/login", "POST", null, lb.toString())
+                    okHttp.newCall(lr).execute().use { r ->
+                        if (!r.isSuccessful) return@use false
+                        val j = JSONObject(r.body?.string().orEmpty())
+                        val newTok = firstString(j, "token", "access_token") ?: return@use false
+                        PrefsStore.authToken = newTok
+                        PrefsStore.authTokenOwner = PrefsStore.currentOwnerKey
+                        true
+                    }
+                }.getOrDefault(false)
+                if (reloginOk) return call(path, method, bodyJson, retryAuth = false)
+            }
+            if (!resp.isSuccessful) throw parseError(text, resp.code, path)
+            return text
+        }
+    }
+
+    private fun callFor(ref: LibRef, path: String, method: String = "GET", bodyJson: String? = null): String {
+        return callForBlocking(ref, path, method, bodyJson)
+    }
+
+    private fun callForBlocking(ref: LibRef, path: String, method: String = "GET", bodyJson: String? = null, retry: Boolean = true): String {
+        if (!ref.isRemote) return call(path, method, bodyJson)
+        val base = peerBase(ref)
+        val tok = fedBrowseToken(ref, force = !retry)
+        val req = buildRequest("$base$path", method, tok, bodyJson)
+        okHttp.newCall(req).execute().use { resp ->
+            val text = resp.body?.string().orEmpty()
+            if (resp.code == 401 && retry) return callForBlocking(ref, path, method, bodyJson, retry = false)
+            if (!resp.isSuccessful) throw parseError(text, resp.code, path)
+            return text
+        }
+    }
+
+    // ---- JSON helpers ----
+
+    private fun parseMediaItem(
+        o: JSONObject,
+        defaultLibId: Int,
+        remoteServerId: Int?,
+        remoteBaseUrl: String?,
+        defaultKind: String = "movie"
+    ): MediaItem? {
+        val id = o.optInt("id", o.optInt("item_id", o.optInt("media_id", -1)))
+        if (id <= 0) return null
+        val libId = o.optInt("library_id", defaultLibId).takeIf { it > 0 } ?: defaultLibId
+        val title = firstString(o, "title", "name", "display_title") ?: return null
+        val kind = firstString(o, "kind", "type", "media_type") ?: defaultKind
+        val base = remoteBaseUrl ?: PrefsStore.serverUrl
+        val poster = absoluteUrl(base, firstString(o, "poster_url", "poster", "cover_url", "thumb", "thumbnail", "image_url", "image"))
+        val backdrop = absoluteUrl(base, firstString(o, "backdrop_url", "backdrop", "art_url", "banner_url", "fanart"))
+        val dur = firstDouble(o, "duration_seconds", "duration_sec", "duration")
+            ?: ((firstDouble(o, "duration_ms") ?: 0.0) / 1000.0)
+        val prog = firstDouble(o, "progress_seconds", "progress_sec", "resume_seconds", "position_seconds")
+            ?: ((firstDouble(o, "progress_ms", "position_ms", "view_offset") ?: 0.0) / 1000.0)
+        val partId = o.optInt("primary_part_id", o.optInt("part_id", -1)).takeIf { it > 0 }
+        val file = firstString(o, "filename", "file", "file_name", "path")
+        val year = o.optInt("year", 0).takeIf { it in 1900..2100 }
+        val rating = firstDouble(o, "rating", "score", "vote_average")
+        val seasonNum = o.optInt("season_number", o.optInt("season", -1)).takeIf { it >= 0 }
+        val epNum = o.optInt("episode_number", o.optInt("episode", -1)).takeIf { it >= 0 }
+        return MediaItem(
+            id = id,
+            libraryId = libId,
+            title = title,
+            originalTitle = firstString(o, "original_title"),
+            kind = kind,
+            year = year,
+            overview = firstString(o, "overview", "summary", "plot", "description"),
+            posterUrl = poster,
+            backdropUrl = backdrop ?: poster,
+            durationSec = dur.coerceAtLeast(0.0),
+            progressSec = prog.coerceAtLeast(0.0),
+            rating = rating,
+            partId = partId,
+            filename = file,
+            resolutionLabel = firstString(o, "resolution", "video_resolution"),
+            codecLabel = firstString(o, "video_codec", "codec"),
+            remoteServerId = remoteServerId ?: o.optInt("remote_server_id", -1).takeIf { it > 0 },
+            remoteBaseUrl = remoteBaseUrl,
+            seasonNumber = seasonNum,
+            episodeNumber = epNum
+        )
+    }
+
+    private fun extractArray(raw: String, vararg keys: String): JSONArray {
+        val trimmed = raw.trim()
+        if (trimmed.startsWith("[")) return runCatching { JSONArray(trimmed) }.getOrDefault(JSONArray())
+        val obj = runCatching { JSONObject(trimmed) }.getOrNull() ?: return JSONArray()
+        for (k in keys) {
+            obj.optJSONArray(k)?.let { return it }
+        }
+        return JSONArray()
+    }
+
+    private fun firstString(o: JSONObject, vararg keys: String): String? {
+        for (k in keys) {
+            if (!o.has(k) || o.isNull(k)) continue
+            val v = o.optString(k, "").trim()
+            if (v.isNotEmpty() && !v.equals("null", ignoreCase = true)) return v
+        }
+        return null
+    }
+
+    private fun firstDouble(o: JSONObject, vararg keys: String): Double? {
+        for (k in keys) {
+            if (!o.has(k) || o.isNull(k)) continue
+            val v = o.optDouble(k, Double.NaN)
+            if (!v.isNaN()) return v
+        }
+        return null
+    }
+
+    private fun parseError(text: String, status: Int, path: String): ApiException {
+        val detail = runCatching {
+            val j = JSONObject(text)
+            firstString(j, "detail", "message", "error")
+        }.getOrNull()
+        return ApiException(detail ?: "요청 실패 ($status): $path", status)
+    }
+}
