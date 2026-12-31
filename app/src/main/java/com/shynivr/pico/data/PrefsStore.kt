@@ -20,6 +20,9 @@ object PrefsStore {
     private const val KEY_DEVICE_ID = "device_id"
     private const val KEY_DEVICE_NAME = "device_name"
     private const val KEY_VR_PREFS = "vr_prefs_json"
+    private const val KEY_PLAYER_PKG = "preferred_player_pkg"
+    private const val KEY_PLAYER_ACT = "preferred_player_act"
+    private const val KEY_PLAYER_LABEL = "preferred_player_label"
 
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private lateinit var prefs: SharedPreferences
@@ -95,5 +98,33 @@ object PrefsStore {
     fun loadVrPrefs(): VrPreferences {
         val raw = prefs.getString(KEY_VR_PREFS, null) ?: return VrPreferences()
         return runCatching { json.decodeFromString<VrPreferences>(raw) }.getOrDefault(VrPreferences())
+    }
+
+    var preferredPlayerPkg: String
+        get() = prefs.getString(KEY_PLAYER_PKG, "").orEmpty()
+        set(value) = prefs.edit().putString(KEY_PLAYER_PKG, value).apply()
+
+    var preferredPlayerActivity: String
+        get() = prefs.getString(KEY_PLAYER_ACT, "").orEmpty()
+        set(value) = prefs.edit().putString(KEY_PLAYER_ACT, value).apply()
+
+    var preferredPlayerLabel: String
+        get() = prefs.getString(KEY_PLAYER_LABEL, "").orEmpty()
+        set(value) = prefs.edit().putString(KEY_PLAYER_LABEL, value).apply()
+
+    fun savePreferredPlayer(pkg: String, activity: String, label: String) {
+        prefs.edit()
+            .putString(KEY_PLAYER_PKG, pkg)
+            .putString(KEY_PLAYER_ACT, activity)
+            .putString(KEY_PLAYER_LABEL, label)
+            .apply()
+    }
+
+    fun clearPreferredPlayer() {
+        prefs.edit()
+            .remove(KEY_PLAYER_PKG)
+            .remove(KEY_PLAYER_ACT)
+            .remove(KEY_PLAYER_LABEL)
+            .apply()
     }
 }

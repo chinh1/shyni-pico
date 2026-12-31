@@ -13,6 +13,14 @@
         <intent>
             <action android:name="org.khronos.openxr.OpenXRRuntimeService" />
         </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="https" android:mimeType="video/*" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="http" android:mimeType="video/*" />
+        </intent>
         <package android:name="com.Sanzaru.Wrath2" />
         <package android:name="cn.vr4p.pico4xvrplayer" />
         <package android:name="com.vr4p.pico4xvrplayer" />

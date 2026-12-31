@@ -666,6 +666,91 @@ private fun SettingsScreen(
             }
         }
 
+        // External 4XVR player target selector (auto-detects clones/repackaged APKs)
+        val context = androidx.compose.ui.platform.LocalContext.current
+        var detectedPlayers by remember { mutableStateOf(FourXvrLauncher.listVideoPlayers(context)) }
+        var pinnedPkg by remember { mutableStateOf(PrefsStore.preferredPlayerPkg) }
+        var pinnedAct by remember { mutableStateOf(PrefsStore.preferredPlayerActivity) }
+
+        Surface(
+            color = CinemaColors.Surface,
+            shape = RoundedCornerShape(14.dp),
+            border = BorderStroke(1.dp, CinemaColors.Border),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("4XVR 직행 플레이어 지정", color = CinemaColors.TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                    TextButton(onClick = { detectedPlayers = FourXvrLauncher.listVideoPlayers(context) }) {
+                        Text("다시 검색")
+                    }
+                }
+                Text(
+                    if (pinnedPkg.isNotBlank()) "현재 고정됨: ${PrefsStore.preferredPlayerLabel.ifBlank { pinnedPkg }} ($pinnedPkg)"
+                    else "자동 감지 사용 중 (선택 창이 뜨면 아래에서 원하는 4XVR 앱을 한 번만 눌러 고정하세요)",
+                    color = if (pinnedPkg.isNotBlank()) CinemaColors.Success else CinemaColors.TextSecondary,
+                    fontSize = 13.sp
+                )
+                if (detectedPlayers.isEmpty()) {
+                    Text("감지된 외부 영상 플레이어가 없습니다.", color = CinemaColors.TextSecondary, fontSize = 13.sp)
+                } else {
+                    detectedPlayers.forEach { target ->
+                        val isPinned = pinnedPkg == target.packageName && pinnedAct == target.activityName
+                        Surface(
+                            color = if (isPinned) Color(0xFF143248) else CinemaColors.SurfaceHigh,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, if (isPinned) CinemaColors.Accent else CinemaColors.Border),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    PrefsStore.savePreferredPlayer(target.packageName, target.activityName, target.label)
+                                    pinnedPkg = target.packageName
+                                    pinnedAct = target.activityName
+                                }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = target.label + if (target.is4xvrMatch) "  [4XVR 감지]" else "",
+                                        color = CinemaColors.TextPrimary,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Text(
+                                        text = "${target.packageName} / ${target.activityName.substringAfterLast('.')}",
+                                        color = CinemaColors.TextSecondary,
+                                        fontSize = 11.sp
+                                    )
+                                }
+                                Text(
+                                    text = if (isPinned) "선택됨" else "지정",
+                                    color = if (isPinned) CinemaColors.Accent else CinemaColors.TextSecondary,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.sp
+                                )
+                            }
+                        }
+                    }
+                }
+                if (pinnedPkg.isNotBlank()) {
+                    TextButton(onClick = {
+                        PrefsStore.clearPreferredPlayer()
+                        pinnedPkg = ""
+                        pinnedAct = ""
+                    }) {
+                        Text("고정 해제 (자동 감지)", color = CinemaColors.TextSecondary)
+                    }
+                }
+            }
+        }
+
         // Server response diagnostics card
         Surface(
             color = CinemaColors.Surface,
