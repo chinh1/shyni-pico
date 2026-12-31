@@ -161,7 +161,18 @@ private fun ShyniPanelApp(
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                 when (state.tab) {
                     PanelTab.HOME -> HomeScreen(state, onOpenItem = vm::openItem, onGoSettings = { vm.selectTab(PanelTab.SETTINGS) })
-                    PanelTab.LIBRARIES -> LibrariesScreen(state, onSelectLib = vm::selectLibrary, onOpenItem = vm::openItem)
+                    PanelTab.LIBRARIES -> LibrariesScreen(
+                        state,
+                        onSelectLib = { lib ->
+                            if (lib.id == -999) {
+                                vm.selectTab(PanelTab.SETTINGS)
+                                vm.runDiagnostics()
+                            } else {
+                                vm.selectLibrary(lib)
+                            }
+                        },
+                        onOpenItem = vm::openItem
+                    )
                     PanelTab.SEARCH -> SearchScreen(state, onQueryChange = vm::updateSearchQuery, onSearch = vm::runSearch, onOpenItem = vm::openItem)
                     PanelTab.SETTINGS -> SettingsScreen(state, vm, onLaunchVr = onLaunchVr, onLaunch2D = onLaunch2D)
                 }
@@ -373,11 +384,19 @@ private fun LibrariesScreen(
         Spacer(Modifier.height(16.dp))
         if (state.libraries.isEmpty()) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text(
-                    text = if (state.loggedIn) "표시할 영상 라이브러리가 없습니다. 우측 상단 새로고침을 눌러 보세요." else "설정 탭에서 서버에 먼저 로그인해 주세요.",
-                    color = CinemaColors.TextSecondary,
-                    fontSize = 15.sp
-                )
+                Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(24.dp)) {
+                    Text(
+                        text = if (state.loggedIn) "표시할 영상 라이브러리가 없습니다." else "설정 탭에서 서버에 먼저 로그인해 주세요.",
+                        color = CinemaColors.TextSecondary,
+                        fontSize = 16.sp
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    if (state.loggedIn) {
+                        Button(onClick = { onSelectLib(com.shynivr.pico.data.LibraryInfo(id = -999, name = "__DIAG__", type = "diag")) }) {
+                            Text("응답 진단 보기")
+                        }
+                    }
+                }
             }
         } else if (state.libraryItems.isEmpty() && !state.loading) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -592,6 +611,40 @@ private fun SettingsScreen(
                     )
                 }) {
                     Text("VR 설정 저장")
+                }
+            }
+        }
+
+        // Server response diagnostics card
+        Surface(
+            color = CinemaColors.Surface,
+            shape = RoundedCornerShape(14.dp),
+            border = BorderStroke(1.dp, CinemaColors.Border),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("서버 응답 진단", color = CinemaColors.TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                Text(
+                    "목록이 비어 있으면 이 버튼을 눌러 HTTP 상태 코드와 실제 응답 구조를 확인하세요.",
+                    color = CinemaColors.TextSecondary,
+                    fontSize = 13.sp
+                )
+                Button(onClick = vm::runDiagnostics) {
+                    Text("서버 응답 진단 실행")
+                }
+                if (state.diagnosticText.isNotBlank()) {
+                    Surface(
+                        color = Color(0xFF070A0F),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = state.diagnosticText,
+                            color = Color(0xFFB6E3FF),
+                            fontSize = 12.sp,
+                            modifier = Modifier.padding(12.dp)
+                        )
+                    }
                 }
             }
         }

@@ -47,7 +47,8 @@ data class MainUiState(
     val resolvingPlayback: Boolean = false,
     val totpChallenge: String? = null,
     val totpMessage: String = "",
-    val vrPrefs: VrPreferences = VrPreferences()
+    val vrPrefs: VrPreferences = VrPreferences(),
+    val diagnosticText: String = ""
 )
 
 class MainViewModel : ViewModel() {
@@ -266,6 +267,14 @@ class MainViewModel : ViewModel() {
     fun saveVrPrefs(vr: VrPreferences) {
         PrefsStore.saveVrPrefs(vr)
         _state.update { it.copy(vrPrefs = vr, statusMessage = "VR 기본 설정이 저장되었습니다.") }
+    }
+
+    fun runDiagnostics() {
+        viewModelScope.launch {
+            _state.update { it.copy(loading = true, error = null) }
+            val report = ShyniApi.runDiagnostics()
+            _state.update { it.copy(loading = false, diagnosticText = report) }
+        }
     }
 
     fun logout() {

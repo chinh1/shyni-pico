@@ -32,6 +32,49 @@ object ShyniApi {
     private var librariesCache: Pair<Long, List<LibraryInfo>>? = null
     private const val LIB_CACHE_TTL_MS = 60_000L
 
+    // Last diagnostic snapshot for on-headset troubleshooting (no secrets/passwords stored)
+    @Volatile
+    var lastDiagnostic: String = ""
+        private set
+
+    private fun recordDiag(msg: String) {
+        lastDiagnostic = (lastDiagnostic + "\n" + msg).trim().takeLast(2400)
+    }
+
+    fun clearDiag() {
+        lastDiagnostic = ""
+    }
+
+    suspend fun runDiagnostics(): String = withContext(Dispatchers.IO) {
+        val sb = StringBuilder()
+        sb.appendLine("Server: ${PrefsStore.serverUrl}")
+        sb.appendLine("Token len: ${getCurrentToken().length}")
+        fun probe(label: String, path: String) {
+            runCatching {
+                val base = PrefsStore.serverUrl
+                val tok = getCurrentToken()
+                val req = buildRequest("$base$path", "GET", tok, null)
+                okHttp.newCall(req).execute().use { resp ->
+                    val body = resp.body?.string().orEmpty().replace("\n", " ")
+                    sb.appendLine("[$label] $path -> HTTP ${resp.code} (${body.length}B)")
+                    sb.appendLine("  ${body.take(320)}")
+                }
+            }.onFailure { e ->
+                sb.appendLine("[$label] $path -> ERR: ${e.javaClass.simpleName}: ${e.message}")
+            }
+        }
+        probe("FED", "/libraries/federated")
+        probe("LIB", "/libraries")
+        probe("HOME", "/home/sections")
+        val libs = runCatching { getLibraries(forceRefresh = true) }.getOrDefault(emptyList())
+        sb.appendLine("Parsed libs (${libs.size}): ${libs.joinToString { "${it.id}:${it.name}(${it.type},r=${it.remoteServerId})" }}")
+        libs.firstOrNull()?.let { first ->
+            probe("MOV", "/libraries/${first.id}/movies")
+            probe("SHW", "/libraries/${first.id}/shows")
+        }
+        sb.toString().also { lastDiagnostic = it }
+    }
+
     fun resetSession() {
         PrefsStore.authToken = ""
         PrefsStore.authTokenOwner = ""
@@ -221,7 +264,9 @@ object ShyniApi {
     }
 
     suspend fun getHomeSections(): List<HomeSection> = withContext(Dispatchers.IO) {
-        val raw = runCatching { call("/home/sections") }.getOrElse { return@withContext emptyList() }
+        val raw = runCatching { call("/home/sections") }
+            .onFailure { e -> recordDiag("HOME fail: ${e.message}") }
+            .getOrElse { return@withContext emptyList() }
         val arr = extractArray(raw, "sections", "items", "data")
         val sections = mutableListOf<HomeSection>()
         val skipPresets = setOf(
@@ -291,9 +336,38 @@ object ShyniApi {
 
             val primaryKind = if (isShowLib) "show" else "movie"
             val fallbackKind = if (isShowLib) "movie" else "show"
-            val primaryItems = runCatching { parseList(callFor(lib.ref, primaryPath), primaryKind) }.getOrDefault(emptyList())
-            if (primaryItems.isNotEmpty()) return@withContext primaryItems
-            runCatching { parseList(callFor(lib.ref, fallbackPath), fallbackKind) }.getOrDefault(emptyList())
+            val errors = mutableListOf<String>()
+
+            fun tryPath(path: String, kind: String): List<MediaItem> {
+                return try {
+                    val raw = callFor(lib.ref, path)
+                    val parsed = parseList(raw, kind)
+                    if (parsed.isEmpty()) {
+                        recordDiag("Empty $path (${raw.length}B): ${raw.replace("\n", " ").take(180)}")
+                    }
+                    parsed
+                } catch (e: Exception) {
+                    errors += "$path -> ${e.message}"
+                    recordDiag("ERR $path -> ${e.message}")
+                    emptyList()
+                }
+            }
+
+            val attempts = listOf(
+                primaryPath to primaryKind,
+                primaryPath.substringBefore("?") to primaryKind,
+                fallbackPath to fallbackKind,
+                fallbackPath.substringBefore("?") to fallbackKind
+            ).distinct()
+
+            for ((p, k) in attempts) {
+                val res = tryPath(p, k)
+                if (res.isNotEmpty()) return@withContext res
+            }
+            if (errors.isNotEmpty()) {
+                throw ApiException("라이브러리 '${lib.name}' 불러오기 실패:\n${errors.first()}")
+            }
+            emptyList()
         }
 
     suspend fun searchAll(query: String): List<MediaItem> = withContext(Dispatchers.IO) {
