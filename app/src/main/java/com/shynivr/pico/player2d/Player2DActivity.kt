@@ -47,6 +47,7 @@ import com.shynivr.pico.MainActivity
 import com.shynivr.pico.data.ResolvedPlayback
 import com.shynivr.pico.data.ShyniApi
 import com.shynivr.pico.ui.panel.ShyniVrTheme
+import com.shynivr.pico.vr.FourXvrLauncher
 import com.shynivr.pico.vr.VrPlayerActivity
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -203,7 +204,7 @@ class Player2DActivity : ComponentActivity() {
                             Text("VR 극장", fontSize = 13.sp)
                         }
                         OutlinedButton(onClick = { openExternalPlayer() }) {
-                            Text("외부앱", fontSize = 12.sp)
+                            Text("4XVR", fontSize = 12.sp)
                         }
                         Spacer(Modifier.width(2.dp))
                         OutlinedButton(onClick = { finish() }) {
@@ -272,11 +273,9 @@ class Player2DActivity : ComponentActivity() {
 
     private fun openExternalPlayer() {
         val pb = playback ?: return
-        val intent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(Uri.parse(pb.streamUrl), "video/*")
-            putExtra("title", pb.title)
-        }
-        runCatching { startActivity(Intent.createChooser(intent, "외부 VR 플레이어 선택")) }
+        val pos = exoPlayer?.currentPosition ?: pb.startPositionMs
+        val intent = FourXvrLauncher.buildIntent(this, pb.copy(startPositionMs = pos))
+        runCatching { startActivity(intent) }
     }
 
     private fun switchToVr() {

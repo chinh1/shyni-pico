@@ -1,10 +1,10 @@
 package com.shynivr.pico
 
 import android.content.Intent
-import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -84,6 +84,7 @@ import com.shynivr.pico.ui.panel.MainViewModel
 import com.shynivr.pico.ui.panel.PanelTab
 import com.shynivr.pico.ui.panel.PosterImage
 import com.shynivr.pico.ui.panel.ShyniVrTheme
+import com.shynivr.pico.vr.FourXvrLauncher
 import com.shynivr.pico.vr.VrPlayerActivity
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -91,6 +92,12 @@ import kotlinx.serialization.json.Json
 class MainActivity : ComponentActivity() {
     private val vm: MainViewModel by viewModels()
     private val json = Json { encodeDefaults = true; ignoreUnknownKeys = true }
+
+    private val externalPlayerLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        // Returning from 4XVR keeps Shyni VR active directly underneath
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -127,16 +134,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun launchExternalPlayer(resolved: ResolvedPlayback) {
-        val intent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(Uri.parse(resolved.streamUrl), "video/*")
-            putExtra("title", resolved.title)
-            val subUrls = resolved.subtitles.mapNotNull { it.url }.map { Uri.parse(it) }.toTypedArray()
-            if (subUrls.isNotEmpty()) {
-                putExtra("subs", subUrls)
-            }
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        runCatching { startActivity(Intent.createChooser(intent, "외부 VR 플레이어 선택 (4XVR 등)")) }
+        val intent = FourXvrLauncher.buildIntent(this, resolved)
+        runCatching { externalPlayerLauncher.launch(intent) }
     }
 
     companion object {
@@ -814,25 +813,25 @@ private fun ItemDetailDialog(
                             Spacer(Modifier.height(12.dp))
                             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                                 Button(
-                                    onClick = { onPlayVr(item) },
+                                    onClick = { onPlayExternal(item) },
                                     colors = ButtonDefaults.buttonColors(containerColor = CinemaColors.Accent),
                                     modifier = Modifier.height(50.dp)
                                 ) {
                                     Icon(Icons.Default.PlayArrow, contentDescription = null)
                                     Spacer(Modifier.width(6.dp))
-                                    Text(if (item.progressSec > 5) "VR 극장 이어보기" else "VR 극장 재생", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                                    Text(if (item.progressSec > 5) "4XVR 이어보기" else "4XVR 재생", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                                }
+                                OutlinedButton(
+                                    onClick = { onPlayVr(item) },
+                                    modifier = Modifier.height(50.dp)
+                                ) {
+                                    Text("내장 VR", fontSize = 15.sp)
                                 }
                                 OutlinedButton(
                                     onClick = { onPlay2D(item) },
                                     modifier = Modifier.height(50.dp)
                                 ) {
                                     Text("2D 창", fontSize = 15.sp)
-                                }
-                                OutlinedButton(
-                                    onClick = { onPlayExternal(item) },
-                                    modifier = Modifier.height(50.dp)
-                                ) {
-                                    Text("외부앱 (4XVR 등)", fontSize = 14.sp)
                                 }
                             }
                         }
@@ -882,16 +881,16 @@ private fun ItemDetailDialog(
                                             )
                                         }
                                     }
-                                    Button(onClick = { onPlayVr(ep) }, modifier = Modifier.height(42.dp)) {
-                                        Text("VR")
-                                    }
-                                    Spacer(Modifier.width(8.dp))
-                                    OutlinedButton(onClick = { onPlay2D(ep) }, modifier = Modifier.height(42.dp)) {
-                                        Text("2D")
+                                    Button(onClick = { onPlayExternal(ep) }, modifier = Modifier.height(42.dp)) {
+                                        Text("4XVR")
                                     }
                                     Spacer(Modifier.width(6.dp))
-                                    OutlinedButton(onClick = { onPlayExternal(ep) }, modifier = Modifier.height(42.dp)) {
-                                        Text("외부")
+                                    OutlinedButton(onClick = { onPlayVr(ep) }, modifier = Modifier.height(42.dp)) {
+                                        Text("VR")
+                                    }
+                                    Spacer(Modifier.width(6.dp))
+                                    OutlinedButton(onClick = { onPlay2D(ep) }, modifier = Modifier.height(42.dp)) {
+                                        Text("2D")
                                     }
                                 }
                             }

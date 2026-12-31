@@ -13,6 +13,10 @@
         <intent>
             <action android:name="org.khronos.openxr.OpenXRRuntimeService" />
         </intent>
+        <package android:name="com.Sanzaru.Wrath2" />
+        <package android:name="cn.vr4p.pico4xvrplayer" />
+        <package android:name="com.vr4p.pico4xvrplayer" />
+        <package android:name="com.vr4p.xvrplayer" />
     </queries>
 
     <application
