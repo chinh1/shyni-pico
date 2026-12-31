@@ -85,12 +85,16 @@ jobs:
           V="${{ env.APP_VERSION }}"
           cp "out/ShyniVR-$V.apk" out/ShyniVR.apk
           git log -1 --pretty=%B | head -20 > out/notes.md
-          gh release create "v$V" out/ShyniVR.apk \
-            --repo "${{ github.repository }}" \
-            --target "${{ github.sha }}" \
-            --title "Shyni VR $V" \
-            --notes-file out/notes.md \
-            --latest
+          for attempt in 1 2 3; do
+            gh release create "v$V" out/ShyniVR.apk \
+              --repo "${{ github.repository }}" \
+              --target "${{ github.sha }}" \
+              --title "Shyni VR $V" \
+              --notes-file out/notes.md \
+              --latest && break
+            echo "::warning::Release create attempt $attempt failed, retrying in 5s..."
+            sleep 5
+          done
 
       - name: Remove signing key
         if: always()

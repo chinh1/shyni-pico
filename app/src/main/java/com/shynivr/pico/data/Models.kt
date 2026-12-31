@@ -66,7 +66,10 @@ data class LibraryInfo(
 ) {
     val ref: LibRef get() = LibRef(lib = id, remoteServerId = remoteServerId, baseUrl = baseUrl)
     val isVideoLibrary: Boolean
-        get() = type.lowercase() in setOf("movie", "movies", "show", "shows", "tv", "video", "videos", "mixed", "anime", "series", "clip", "clips")
+        get() = type.lowercase() !in setOf(
+            "music", "audio", "audiobook", "audiobooks",
+            "book", "books", "comic", "comics", "manga", "novel", "photo", "photos"
+        )
 }
 
 @Serializable

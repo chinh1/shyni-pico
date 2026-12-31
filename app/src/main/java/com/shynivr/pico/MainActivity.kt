@@ -371,14 +371,32 @@ private fun LibrariesScreen(
             }
         }
         Spacer(Modifier.height(16.dp))
-        LazyVerticalGrid(
-            columns = GridCells.Adaptive(minSize = 156.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
-            horizontalArrangement = Arrangement.spacedBy(14.dp),
-            modifier = Modifier.fillMaxSize()
-        ) {
-            items(state.libraryItems, key = { "${it.libraryId}_${it.kind}_${it.id}" }) { item ->
-                MediaPosterCard(item = item, onClick = { onOpenItem(item) }, fillWidth = true)
+        if (state.libraries.isEmpty()) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Text(
+                    text = if (state.loggedIn) "표시할 영상 라이브러리가 없습니다. 우측 상단 새로고침을 눌러 보세요." else "설정 탭에서 서버에 먼저 로그인해 주세요.",
+                    color = CinemaColors.TextSecondary,
+                    fontSize = 15.sp
+                )
+            }
+        } else if (state.libraryItems.isEmpty() && !state.loading) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Text(
+                    text = "'${state.selectedLibrary?.name.orEmpty()}' 라이브러리에 영상 항목이 없습니다.",
+                    color = CinemaColors.TextSecondary,
+                    fontSize = 15.sp
+                )
+            }
+        } else {
+            LazyVerticalGrid(
+                columns = GridCells.Adaptive(minSize = 156.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                items(state.libraryItems, key = { "${it.libraryId}_${it.kind}_${it.id}" }) { item ->
+                    MediaPosterCard(item = item, onClick = { onOpenItem(item) }, fillWidth = true)
+                }
             }
         }
     }

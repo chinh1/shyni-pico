@@ -159,36 +159,64 @@ object ShyniApi {
         val now = System.currentTimeMillis()
         if (!forceRefresh) {
             librariesCache?.let { (ts, list) ->
-                if (now - ts < LIB_CACHE_TTL_MS) return@withContext list
+                if (now - ts < LIB_CACHE_TTL_MS && list.isNotEmpty()) return@withContext list
             }
         }
-        val raw = runCatching { call("/libraries/federated") }
-            .getOrElse { call("/libraries") }
-        val arr = extractArray(raw, "libraries", "items", "data", "results")
         val libs = mutableListOf<LibraryInfo>()
-        for (i in 0 until arr.length()) {
-            val o = arr.optJSONObject(i) ?: continue
-            val id = o.optInt("id", o.optInt("library_id", -1))
-            if (id < 0) continue
-            val name = firstString(o, "name", "title", "label") ?: "Library $id"
-            val type = firstString(o, "type", "kind", "library_type", "media_type") ?: "movies"
-            val remoteId = o.optInt("remote_server_id", -1).takeIf { it > 0 }
-                ?: o.optInt("server_id", -1).takeIf { it > 0 && o.optBoolean("is_remote", false) }
-            val remoteName = firstString(o, "remote_server_name", "server_name")
-            val baseUrl = firstString(o, "base_url", "peer_base_url", "server_url")?.trimEnd('/')
-            val count = o.optInt("item_count", o.optInt("count", 0))
-            libs += LibraryInfo(
-                id = id,
-                name = name,
-                type = type,
-                itemCount = count,
-                remoteServerId = remoteId,
-                remoteServerName = remoteName,
-                baseUrl = baseUrl
-            )
+
+        // 1. Prefer /libraries/federated (returns { "servers": [ { "libraries": [...] } ], "refreshing": bool })
+        val fedRaw = runCatching { call("/libraries/federated") }.getOrNull()
+        if (!fedRaw.isNullOrBlank()) {
+            val root = runCatching { JSONObject(fedRaw) }.getOrNull()
+            val servers = root?.optJSONArray("servers")
+            if (servers != null) {
+                for (si in 0 until servers.length()) {
+                    val srv = servers.optJSONObject(si) ?: continue
+                    val isRemote = srv.optBoolean("remote", false)
+                    val rsid = if (isRemote) srv.optInt("server_id", -1).takeIf { it > 0 } else null
+                    val sName = firstString(srv, "server_name", "name")
+                    val baseUrl = firstString(srv, "base_url", "server_url")?.trimEnd('/')
+                    val sLibs = srv.optJSONArray("libraries") ?: continue
+                    for (li in 0 until sLibs.length()) {
+                        val o = sLibs.optJSONObject(li) ?: continue
+                        val id = o.optInt("id", o.optInt("library_id", -1))
+                        if (id < 0) continue
+                        val name = firstString(o, "name", "title", "label") ?: "Library $id"
+                        val type = firstString(o, "type", "kind", "library_type", "media_type") ?: "movies"
+                        val count = o.optInt("item_count", o.optInt("count", 0))
+                        libs += LibraryInfo(
+                            id = id,
+                            name = name,
+                            type = type,
+                            itemCount = count,
+                            remoteServerId = rsid,
+                            remoteServerName = if (isRemote) sName else null,
+                            baseUrl = if (isRemote) baseUrl else null
+                        )
+                    }
+                }
+            }
         }
-        val videoLibs = libs.filter { it.isVideoLibrary }.ifEmpty { libs }
-        librariesCache = now to videoLibs
+
+        // 2. Fallback to /libraries if federated returned nothing
+        if (libs.isEmpty()) {
+            val raw = call("/libraries")
+            val arr = extractArray(raw, "libraries", "items", "data", "results")
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val id = o.optInt("id", o.optInt("library_id", -1))
+                if (id < 0) continue
+                val name = firstString(o, "name", "title", "label") ?: "Library $id"
+                val type = firstString(o, "type", "kind", "library_type", "media_type") ?: "movies"
+                val count = o.optInt("item_count", o.optInt("count", 0))
+                libs += LibraryInfo(id = id, name = name, type = type, itemCount = count)
+            }
+        }
+
+        val videoLibs = libs.filter { it.isVideoLibrary }
+        if (videoLibs.isNotEmpty()) {
+            librariesCache = now to videoLibs
+        }
         videoLibs
     }
 
@@ -196,11 +224,17 @@ object ShyniApi {
         val raw = runCatching { call("/home/sections") }.getOrElse { return@withContext emptyList() }
         val arr = extractArray(raw, "sections", "items", "data")
         val sections = mutableListOf<HomeSection>()
+        val skipPresets = setOf(
+            "quick_picks", "recent_albums", "recent_tracks", "favorite_tracks",
+            "top_artists", "music_playlists", "recent_books", "reading_now",
+            "audiobooks", "continue_reading", "book_playlists"
+        )
         for (i in 0 until arr.length()) {
             val s = arr.optJSONObject(i) ?: continue
-            val title = firstString(s, "title", "name", "label") ?: continue
+            val presetKey = firstString(s, "preset_key", "key").orEmpty().lowercase()
+            if (presetKey in skipPresets) continue
+            val title = firstString(s, "title", "name", "label") ?: presetKey.ifEmpty { continue }
             val sType = firstString(s, "type", "kind", "media_type").orEmpty().lowercase()
-            // Skip pure music/book/audiobook sections
             if (sType in setOf("music", "album", "albums", "track", "tracks", "artist", "artists", "book", "books", "audiobook", "audiobooks", "playlist", "playlists")) {
                 continue
             }
@@ -208,14 +242,17 @@ object ShyniApi {
             val items = mutableListOf<MediaItem>()
             for (j in 0 until itemsArr.length()) {
                 val itemObj = itemsArr.optJSONObject(j) ?: continue
-                val kind = firstString(itemObj, "kind", "type", "media_type").orEmpty().lowercase()
+                val kind = firstString(itemObj, "media_type", "kind", "type").orEmpty().lowercase()
                 if (kind in setOf("track", "album", "artist", "book", "comic", "audiobook", "music")) continue
-                val parsed = parseMediaItem(itemObj, itemObj.optInt("library_id", 0), null, null)
+                val libId = itemObj.optInt("library_view_id", itemObj.optInt("library_id", itemObj.optInt("lib", 0)))
+                val remoteId = itemObj.optInt("remote_server_id", -1).takeIf { it > 0 }
+                val remoteBase = firstString(itemObj, "base_url", "peer_base_url", "server_url")?.trimEnd('/')
+                val parsed = parseMediaItem(itemObj, libId, remoteId, remoteBase)
                 if (parsed != null) items += parsed
             }
             if (items.isNotEmpty()) {
                 sections += HomeSection(
-                    id = firstString(s, "id", "key") ?: "sec_$i",
+                    id = firstString(s, "id", "preset_key", "key") ?: "sec_$i",
                     title = title,
                     items = items
                 )
@@ -226,27 +263,35 @@ object ShyniApi {
 
     suspend fun getLibraryItems(lib: LibraryInfo, limit: Int = 100, offset: Int = 0): List<MediaItem> =
         withContext(Dispatchers.IO) {
-            val isShowLib = lib.type.lowercase() in setOf("show", "shows", "tv", "series", "anime")
-            val endpoint = if (isShowLib) {
+            val isShowLib = lib.type.lowercase() in setOf("show", "shows", "tv", "series", "anime", "drama")
+            val primaryPath = if (isShowLib) {
                 "/libraries/${lib.id}/shows?limit=$limit&offset=$offset"
             } else {
                 "/libraries/${lib.id}/movies?limit=$limit&offset=$offset"
             }
-            val raw = runCatching { callFor(lib.ref, endpoint) }
-                .getOrElse {
-                    val fallback = if (isShowLib) "/libraries/${lib.id}/movies?limit=$limit&offset=$offset"
-                    else "/libraries/${lib.id}/shows?limit=$limit&offset=$offset"
-                    callFor(lib.ref, fallback)
-                }
-            val arr = extractArray(raw, "items", "movies", "shows", "results", "data")
-            val list = mutableListOf<MediaItem>()
-            for (i in 0 until arr.length()) {
-                val o = arr.optJSONObject(i) ?: continue
-                parseMediaItem(o, lib.id, lib.remoteServerId, lib.baseUrl, defaultKind = if (isShowLib) "show" else "movie")?.let {
-                    list += it
-                }
+            val fallbackPath = if (isShowLib) {
+                "/libraries/${lib.id}/movies?limit=$limit&offset=$offset"
+            } else {
+                "/libraries/${lib.id}/shows?limit=$limit&offset=$offset"
             }
-            list
+
+            fun parseList(raw: String, defaultKind: String): List<MediaItem> {
+                val arr = extractArray(raw, "items", "movies", "shows", "results", "data")
+                val out = mutableListOf<MediaItem>()
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    parseMediaItem(o, lib.id, lib.remoteServerId, lib.baseUrl, defaultKind = defaultKind)?.let {
+                        out += it
+                    }
+                }
+                return out
+            }
+
+            val primaryKind = if (isShowLib) "show" else "movie"
+            val fallbackKind = if (isShowLib) "movie" else "show"
+            val primaryItems = runCatching { parseList(callFor(lib.ref, primaryPath), primaryKind) }.getOrDefault(emptyList())
+            if (primaryItems.isNotEmpty()) return@withContext primaryItems
+            runCatching { parseList(callFor(lib.ref, fallbackPath), fallbackKind) }.getOrDefault(emptyList())
         }
 
     suspend fun searchAll(query: String): List<MediaItem> = withContext(Dispatchers.IO) {
@@ -404,9 +449,9 @@ object ShyniApi {
         for (i in 0 until arr.length()) {
             val o = arr.optJSONObject(i) ?: continue
             val id = firstString(o, "id", "subtitle_id") ?: "$i"
-            val lang = firstString(o, "language", "lang")
+            val lang = firstString(o, "lang_code", "language", "lang")
             val format = firstString(o, "format", "codec", "ext")?.lowercase()
-            val label = firstString(o, "title", "label", "name")
+            val label = firstString(o, "display_name", "title", "label", "name")
                 ?: listOfNotNull(lang?.uppercase(), format?.uppercase()).joinToString(" · ").ifEmpty { "자막 ${i + 1}" }
             val rawUrl = firstString(o, "url", "raw_url", "download_url")
             val isExt = o.optBoolean("is_external", rawUrl != null)
@@ -574,24 +619,37 @@ object ShyniApi {
         remoteBaseUrl: String?,
         defaultKind: String = "movie"
     ): MediaItem? {
-        val id = o.optInt("id", o.optInt("item_id", o.optInt("media_id", -1)))
+        val id = firstInt(o, "id", "metadata_item_id", "item_id", "media_id", "view_item_id")
         if (id <= 0) return null
-        val libId = o.optInt("library_id", defaultLibId).takeIf { it > 0 } ?: defaultLibId
-        val title = firstString(o, "title", "name", "display_title") ?: return null
-        val kind = firstString(o, "kind", "type", "media_type") ?: defaultKind
+        val libId = firstInt(o, "library_view_id", "library_id", "lib").takeIf { it > 0 } ?: defaultLibId
+        val title = firstString(o, "title", "card_title", "show_title", "name", "display_title") ?: return null
+        val kind = firstString(o, "media_type", "kind", "type", "entry_type") ?: defaultKind
         val base = remoteBaseUrl ?: PrefsStore.serverUrl
-        val poster = absoluteUrl(base, firstString(o, "poster_url", "poster", "cover_url", "thumb", "thumbnail", "image_url", "image"))
-        val backdrop = absoluteUrl(base, firstString(o, "backdrop_url", "backdrop", "art_url", "banner_url", "fanart"))
-        val dur = firstDouble(o, "duration_seconds", "duration_sec", "duration")
+        val poster = absoluteUrl(base, firstString(o, "thumb_url", "poster_url", "poster", "show_thumb_url", "cover_url", "thumb", "thumbnail", "image_url", "image"))
+        val backdrop = absoluteUrl(base, firstString(o, "art_url", "backdrop_url", "backdrop", "banner_url", "fanart", "theme_url"))
+        val dur = firstDouble(o, "duration_sec", "duration_seconds", "duration")
             ?: ((firstDouble(o, "duration_ms") ?: 0.0) / 1000.0)
-        val prog = firstDouble(o, "progress_seconds", "progress_sec", "resume_seconds", "position_seconds")
+        val prog = firstDouble(o, "progress_sec", "progress_seconds", "resume_seconds", "position_seconds")
             ?: ((firstDouble(o, "progress_ms", "position_ms", "view_offset") ?: 0.0) / 1000.0)
-        val partId = o.optInt("primary_part_id", o.optInt("part_id", -1)).takeIf { it > 0 }
-        val file = firstString(o, "filename", "file", "file_name", "path")
+        var partId = firstInt(o, "primary_part_id", "part_id", "media_part_id").takeIf { it > 0 }
+        var file = firstString(o, "filename", "file", "file_name", "path")
+        var resolvedDur = dur
+        val partsArr = o.optJSONArray("parts")
+        if (partsArr != null && partsArr.length() > 0) {
+            val p0 = partsArr.optJSONObject(0)
+            if (p0 != null) {
+                if (partId == null) partId = firstInt(p0, "id", "part_id").takeIf { it > 0 }
+                if (file.isNullOrBlank()) file = firstString(p0, "file", "filename", "path", "name")
+                if (resolvedDur <= 0.0) {
+                    resolvedDur = firstDouble(p0, "duration_sec", "duration_seconds", "duration")
+                        ?: ((firstDouble(p0, "duration_ms") ?: 0.0) / 1000.0)
+                }
+            }
+        }
         val year = o.optInt("year", 0).takeIf { it in 1900..2100 }
         val rating = firstDouble(o, "rating", "score", "vote_average")
-        val seasonNum = o.optInt("season_number", o.optInt("season", -1)).takeIf { it >= 0 }
-        val epNum = o.optInt("episode_number", o.optInt("episode", -1)).takeIf { it >= 0 }
+        val seasonNum = firstInt(o, "season_number", "season").takeIf { it >= 0 }
+        val epNum = firstInt(o, "episode_number", "episode").takeIf { it >= 0 }
         return MediaItem(
             id = id,
             libraryId = libId,
@@ -599,21 +657,30 @@ object ShyniApi {
             originalTitle = firstString(o, "original_title"),
             kind = kind,
             year = year,
-            overview = firstString(o, "overview", "summary", "plot", "description"),
+            overview = firstString(o, "summary", "overview", "plot", "description", "tagline"),
             posterUrl = poster,
             backdropUrl = backdrop ?: poster,
-            durationSec = dur.coerceAtLeast(0.0),
+            durationSec = resolvedDur.coerceAtLeast(0.0),
             progressSec = prog.coerceAtLeast(0.0),
             rating = rating,
             partId = partId,
             filename = file,
-            resolutionLabel = firstString(o, "resolution", "video_resolution"),
+            resolutionLabel = firstString(o, "resolution", "video_resolution", "edition"),
             codecLabel = firstString(o, "video_codec", "codec"),
             remoteServerId = remoteServerId ?: o.optInt("remote_server_id", -1).takeIf { it > 0 },
             remoteBaseUrl = remoteBaseUrl,
             seasonNumber = seasonNum,
             episodeNumber = epNum
         )
+    }
+
+    private fun firstInt(o: JSONObject, vararg keys: String): Int {
+        for (k in keys) {
+            if (!o.has(k) || o.isNull(k)) continue
+            val v = o.optInt(k, Int.MIN_VALUE)
+            if (v != Int.MIN_VALUE) return v
+        }
+        return -1
     }
 
     private fun extractArray(raw: String, vararg keys: String): JSONArray {
