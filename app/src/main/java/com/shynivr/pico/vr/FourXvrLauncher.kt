@@ -19,7 +19,7 @@ data class ExternalPlayerTarget(
  * Direct one-tap launcher for 4XVR / 4SVR (including repackaged/clone package names).
  * Priority:
  *   1. User-pinned player in Settings (PrefsStore)
- *   2. Any installed video/* activity matching V4FileLoadActivity / vr4p / 4xvr / 4svr / xvr / wrath2
+ *   2. Any installed video player activity matching V4FileLoadActivity / vr4p / 4xvr / 4svr / xvr / wrath2
  *   3. Known 4XVR package names
  *   4. System chooser fallback
  */
