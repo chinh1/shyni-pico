@@ -216,6 +216,16 @@ class VrPlayerActivity : ComponentActivity(), NativeXrBridge.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 renderAndUploadPanel(force = true)
             }
+
+            override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                val causeMsg = error.cause?.message ?: error.message ?: error.errorCodeName
+                Toast.makeText(
+                    this@VrPlayerActivity,
+                    "VR 재생 오류 (${error.errorCodeName}): $causeMsg",
+                    Toast.LENGTH_LONG
+                ).show()
+                fallbackTo2D("VR 재생 오류 (${error.errorCodeName}): $causeMsg")
+            }
         })
 
         val subs = pb.subtitles.mapNotNull { sub ->

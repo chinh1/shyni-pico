@@ -94,7 +94,9 @@ data class MediaItem(
     val remoteBaseUrl: String? = null,
     val showId: Int? = null,
     val seasonNumber: Int? = null,
-    val episodeNumber: Int? = null
+    val episodeNumber: Int? = null,
+    val viewItemId: Int? = null,
+    val librarySectionId: Int? = null
 ) {
     val ref: LibRef get() = LibRef(lib = libraryId, remoteServerId = remoteServerId, baseUrl = remoteBaseUrl)
     val progressFraction: Float

@@ -48,6 +48,7 @@ class Player2DActivity : ComponentActivity() {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private var exoPlayer: ExoPlayer? = null
     private var playback: ResolvedPlayback? = null
+    private val errorText = androidx.compose.runtime.mutableStateOf<String?>(null)
 
     @OptIn(UnstableApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -66,6 +67,13 @@ class Player2DActivity : ComponentActivity() {
             .setMediaSourceFactory(DefaultMediaSourceFactory(dsFactory))
             .build()
         exoPlayer = player
+
+        player.addListener(object : androidx.media3.common.Player.Listener {
+            override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                val causeMsg = error.cause?.message ?: error.message ?: error.errorCodeName
+                errorText.value = "재생 오류 (${error.errorCodeName}): $causeMsg\nURL: ${pb.streamUrl.take(140)}"
+            }
+        })
 
         val subs = pb.subtitles.mapNotNull { sub ->
             val u = sub.url ?: return@mapNotNull null
@@ -110,6 +118,17 @@ class Player2DActivity : ComponentActivity() {
                         },
                         modifier = Modifier.fillMaxSize()
                     )
+
+                    errorText.value?.let { msg ->
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .background(Color(0xDD2A0E12))
+                                .padding(24.dp)
+                        ) {
+                            Text(msg, color = Color(0xFFFFB4B4))
+                        }
+                    }
 
                     Row(
                         modifier = Modifier

@@ -450,45 +450,99 @@ object ShyniApi {
             "X-Device-Id" to PrefsStore.deviceId
         )
 
-        // 1. Resolve primary partId & filename
+        // 1. Resolve primary partId, viewItemId, libraryViewId, librarySectionId, filename
         var partId = item.partId
         var filename = item.filename
         var durationSec = item.durationSec
-        if (partId == null || partId <= 0) {
-            val ppRaw = runCatching { callFor(item.ref, "/libraries/${item.libraryId}/items/${item.id}/primary_part") }.getOrNull()
-            if (ppRaw != null) {
-                val pp = runCatching { JSONObject(ppRaw) }.getOrNull()
-                if (pp != null) {
-                    partId = pp.optInt("part_id", pp.optInt("id", -1)).takeIf { it > 0 }
-                    if (filename.isNullOrBlank()) filename = firstString(pp, "file", "filename", "path", "name")
-                    if (durationSec <= 0.0) {
-                        durationSec = firstDouble(pp, "duration", "duration_sec", "duration_seconds")
-                            ?: ((firstDouble(pp, "duration_ms") ?: 0.0) / 1000.0)
+        var libViewId: Int? = item.libraryId.takeIf { it > 0 }
+        var viewItemId: Int? = item.viewItemId
+        var sectionId: Int? = item.librarySectionId
+
+        // Try movie detail first if movie and missing parts/ids
+        if (!item.isShow && item.kind.lowercase() in setOf("movie", "video") && (partId == null || partId <= 0 || viewItemId == null)) {
+            val mdRaw = runCatching { callFor(item.ref, "/libraries/${item.libraryId}/movies/${item.id}") }.getOrNull()
+            if (!mdRaw.isNullOrBlank()) {
+                val md = runCatching { JSONObject(mdRaw) }.getOrNull()
+                if (md != null) {
+                    if (libViewId == null) libViewId = firstInt(md, "library_view_id", "library_id").takeIf { it > 0 }
+                    if (viewItemId == null) viewItemId = firstInt(md, "view_item_id").takeIf { it > 0 }
+                    if (sectionId == null) sectionId = firstInt(md, "library_section_id").takeIf { it > 0 }
+                    val partsArr = md.optJSONArray("parts")
+                    if (partsArr != null && partsArr.length() > 0) {
+                        val p0 = partsArr.optJSONObject(0)
+                        if (p0 != null) {
+                            if (partId == null || partId <= 0) partId = firstInt(p0, "id", "part_id", "media_part_id").takeIf { it > 0 }
+                            if (filename.isNullOrBlank()) filename = firstString(p0, "file", "filename", "path", "name")
+                            if (durationSec <= 0.0) {
+                                durationSec = firstDouble(p0, "duration_sec", "duration_seconds", "duration")
+                                    ?: ((firstDouble(p0, "duration_ms") ?: 0.0) / 1000.0)
+                            }
+                        }
+                    }
+                    // Check playback_target.part_id if present
+                    val target = md.optJSONObject("playback_target")
+                    if (target != null && (partId == null || partId <= 0)) {
+                        partId = firstInt(target, "part_id", "primary_part_id", "id").takeIf { it > 0 }
                     }
                 }
             }
         }
-        val resolvedPartId = partId ?: item.id
 
-        // 2. Request stream ticket (preferred) or fall back to direct stream endpoint
-        var streamUrl: String? = null
-        val ticketRaw = runCatching {
-            callFor(item.ref, "/stream-ticket/$resolvedPartId", method = "POST")
-        }.getOrNull()
-        if (ticketRaw != null) {
-            val tj = runCatching { JSONObject(ticketRaw) }.getOrNull()
-            if (tj != null) {
-                val directUrl = firstString(tj, "stream_url", "url", "playback_url")
-                val ticket = firstString(tj, "stream_ticket", "ticket")
-                streamUrl = when {
-                    !directUrl.isNullOrBlank() -> absoluteUrl(base, directUrl)
-                    !ticket.isNullOrBlank() -> "$base/stream/$resolvedPartId?ticket=${URLEncoder.encode(ticket, "UTF-8")}"
-                    else -> null
+        // Fallback to primary_part endpoint (matches ShyniApi.swift exactly!)
+        val ppRaw = runCatching { callFor(item.ref, "/libraries/${item.libraryId}/items/${item.id}/primary_part") }.getOrNull()
+        if (!ppRaw.isNullOrBlank()) {
+            val pp = runCatching { JSONObject(ppRaw) }.getOrNull()
+            if (pp != null) {
+                if (partId == null || partId <= 0) partId = firstInt(pp, "part_id", "id", "media_part_id").takeIf { it > 0 }
+                firstInt(pp, "library_view_id").takeIf { it > 0 }?.let { libViewId = it }
+                firstInt(pp, "view_item_id").takeIf { it > 0 }?.let { viewItemId = it }
+                firstInt(pp, "library_section_id").takeIf { it > 0 }?.let { sectionId = it }
+                if (filename.isNullOrBlank()) filename = firstString(pp, "file", "filename", "path", "name")
+                if (durationSec <= 0.0) {
+                    durationSec = firstDouble(pp, "duration_sec", "duration_seconds", "duration")
+                        ?: ((firstDouble(pp, "duration_ms") ?: 0.0) / 1000.0)
                 }
             }
         }
+
+        val resolvedPartId = partId ?: throw ApiException("재생할 파일(part_id)을 찾지 못했습니다. (item=${item.id}, lib=${item.libraryId})")
+
+        // 2. Request stream ticket with fallback query param combinations (matches ShyniApi.swift)
+        val queryAttempts = buildList {
+            if (libViewId != null && viewItemId != null) add("?library_view_id=$libViewId&view_item_id=$viewItemId")
+            if (libViewId != null) add("?library_view_id=$libViewId")
+            if (sectionId != null) add("?library_section_id=$sectionId")
+            add("")
+        }.distinct()
+
+        var streamUrl: String? = null
+        var lastTicketErr: String? = null
+        for (q in queryAttempts) {
+            try {
+                val ticketRaw = callFor(item.ref, "/stream-ticket/$resolvedPartId$q", method = "POST")
+                val tj = runCatching { JSONObject(ticketRaw) }.getOrNull()
+                if (tj != null) {
+                    val directUrl = firstString(tj, "stream_url", "url", "playback_url")
+                    val ticket = firstString(tj, "stream_ticket", "ticket")
+                    streamUrl = when {
+                        !directUrl.isNullOrBlank() -> absoluteUrl(base, directUrl)
+                        !ticket.isNullOrBlank() -> {
+                            val enc = URLEncoder.encode(ticket, "UTF-8")
+                            "$base/stream/$resolvedPartId?ticket=$enc"
+                        }
+                        else -> null
+                    }
+                    if (!streamUrl.isNullOrBlank()) break
+                }
+            } catch (e: Exception) {
+                lastTicketErr = "$q -> ${e.message}"
+                recordDiag("Ticket fail /stream-ticket/$resolvedPartId$q -> ${e.message}")
+            }
+        }
         if (streamUrl.isNullOrBlank()) {
+            // Final fallback: direct stream URL with Bearer header
             streamUrl = "$base/stream/$resolvedPartId"
+            recordDiag("Ticket fallback direct stream: $lastTicketErr")
         }
 
         // 3. Load external / embedded subtitle list
@@ -746,7 +800,9 @@ object ShyniApi {
             remoteServerId = remoteServerId ?: o.optInt("remote_server_id", -1).takeIf { it > 0 },
             remoteBaseUrl = remoteBaseUrl,
             seasonNumber = seasonNum,
-            episodeNumber = epNum
+            episodeNumber = epNum,
+            viewItemId = firstInt(o, "view_item_id").takeIf { it > 0 },
+            librarySectionId = firstInt(o, "library_section_id").takeIf { it > 0 }
         )
     }
 
