@@ -32,6 +32,95 @@ object ShyniApi {
     private var librariesCache: Pair<Long, List<LibraryInfo>>? = null
     private const val LIB_CACHE_TTL_MS = 60_000L
 
+    // Last parsed federation server list (including servers whose libraries are hidden behind a password).
+    @Volatile
+    private var federationSnapshot: List<FedServerInfo> = emptyList()
+    fun getFederationSnapshot(): List<FedServerInfo> = federationSnapshot
+
+    // Best-effort password-unlock endpoints for password-protected ("spoiler") federated servers.
+    private val unlockEndpointPaths = listOf(
+        "/federation/servers/%d/unlock",
+        "/federation/servers/%d/verify-password",
+        "/federation/servers/%d/verify",
+        "/federation/servers/%d/auth",
+        "/federation/servers/%d/password",
+        "/federation/servers/%d/access"
+    )
+
+    private fun isLockedObject(o: JSONObject): Boolean {
+        val boolKeys = listOf(
+            "locked", "is_locked", "password_required", "requires_password", "has_password",
+            "pin_required", "requires_pin", "has_pin", "protected", "is_protected", "needs_password",
+            "password_protected", "auth_required", "locked_by_password"
+        )
+        for (k in boolKeys) {
+            if (o.has(k)) {
+                val v = o.opt(k)
+                if (v is Boolean && v) return true
+                if (v is Number && v.toInt() != 0) return true
+                if (v is String && v.lowercase() in setOf("true", "1", "yes", "locked", "password", "pin")) return true
+            }
+        }
+        for (k in listOf("status", "state", "access", "access_state", "lock_state", "visibility", "security")) {
+            val s = o.optString(k, "").lowercase()
+            if (s in setOf("locked", "password", "password_required", "protected", "pin", "private", "restricted")) return true
+        }
+        return false
+    }
+
+    private fun parseFedServerObject(srv: JSONObject): FedServerInfo {
+        val isRemote = srv.optBoolean("remote", false) ||
+            (srv.optInt("server_id", -1) > 0 && !srv.has("remote"))
+        val rsid = srv.optInt("server_id", srv.optInt("id", -1)).takeIf { it > 0 }
+        val name = firstString(srv, "server_name", "name", "title") ?: "원격 서버"
+        val libs = srv.optJSONArray("libraries") ?: srv.optJSONArray("sections") ?: srv.optJSONArray("views")
+        return FedServerInfo(
+            serverId = if (isRemote) rsid else null,
+            name = name,
+            remote = isRemote,
+            locked = isLockedObject(srv),
+            reachable = srv.optBoolean("reachable", true),
+            libraryCount = libs?.length() ?: 0
+        )
+    }
+
+    /**
+     * Tries to unlock a password-protected federated server. The Shyni server API shape for
+     * locked servers is not documented in Shyniamp, so several likely endpoint/body variants
+     * are attempted and the first HTTP success wins. Returns the server's message.
+     */
+    suspend fun unlockFederationServer(serverId: Int, password: String): String = withContext(Dispatchers.IO) {
+        var lastErr: Exception? = null
+        val bodies = listOf(
+            JSONObject().put("password", password).toString(),
+            JSONObject().put("pin", password).toString(),
+            JSONObject().put("server_id", serverId).put("password", password).toString()
+        )
+        val paths = unlockEndpointPaths.map { it.format(serverId) } + listOf("/federation/unlock", "/federation/servers/unlock")
+        for (path in paths) {
+            for (body in bodies) {
+                try {
+                    val raw = call(path, method = "POST", bodyJson = body)
+                    val msg = runCatching {
+                        val j = JSONObject(raw)
+                        firstString(j, "message", "detail", "status") ?: "잠금 해제됨"
+                    }.getOrElse { "잠금 해제됨" }
+                    recordDiag("UNLOCK ok: $path")
+                    librariesCache = null
+                    return@withContext msg
+                } catch (e: ApiException) {
+                    lastErr = e
+                    recordDiag("UNLOCK $path -> ${e.message}")
+                    // Wrong password / forbidden: stop trying other body variants on this path
+                    if (e.statusCode == 401 || e.statusCode == 403) break
+                } catch (e: Exception) {
+                    lastErr = e
+                }
+            }
+        }
+        throw ApiException(lastErr?.message ?: "잠금 해제에 실패했습니다.")
+    }
+
     // Last diagnostic snapshot for on-headset troubleshooting (no secrets/passwords stored)
     @Volatile
     var lastDiagnostic: String = ""
@@ -64,6 +153,7 @@ object ShyniApi {
             }
         }
         probe("FED", "/libraries/federated", limit = 2400)
+        probe("FS", "/federation/servers", limit = 1200)
         probe("LIB", "/libraries")
         probe("HOME", "/home/sections")
         val libs = runCatching { getLibraries(forceRefresh = true) }.getOrDefault(emptyList())
@@ -80,6 +170,7 @@ object ShyniApi {
         PrefsStore.authTokenOwner = ""
         fedTokens.clear()
         librariesCache = null
+        federationSnapshot = emptyList()
     }
 
     fun getCurrentToken(): String {
@@ -230,25 +321,32 @@ object ShyniApi {
         if (!fedRaw.isNullOrBlank()) {
             root = root ?: runCatching { JSONObject(fedRaw) }.getOrNull()
             val servers = root?.optJSONArray("servers")
+            val snap = mutableListOf<FedServerInfo>()
             if (servers != null) {
                 var serverCount = 0
                 for (si in 0 until servers.length()) {
                     val srv = servers.optJSONObject(si) ?: continue
                     serverCount++
-                    val isRemote = srv.optBoolean("remote", false) ||
-                        (srv.optInt("server_id", -1) > 0 && !srv.has("remote"))
-                    val rsid = if (isRemote) srv.optInt("server_id", -1).takeIf { it > 0 } else null
-                    val sName = firstString(srv, "server_name", "name", "title")
+                    val info = parseFedServerObject(srv)
+                    snap += info
+                    val isRemote = info.remote
+                    val rsid = info.serverId
+                    val sName = info.name
                     val baseUrl = firstString(srv, "base_url", "server_url", "peer_base_url")?.trimEnd('/')
-                    val reachable = srv.optBoolean("reachable", true)
+                    val reachable = info.reachable
+                    val serverLocked = info.locked
                     val sLibs = srv.optJSONArray("libraries")
                         ?: srv.optJSONArray("sections")
                         ?: srv.optJSONArray("views")
                     if (sLibs == null) {
-                        recordDiag("FED server '${sName ?: si}' (remote=$isRemote, id=$rsid, reachable=$reachable) has no libraries array")
+                        recordDiag("FED server '$sName' (remote=$isRemote, id=$rsid, reachable=$reachable, locked=$serverLocked) has no libraries array")
                         continue
                     }
-                    recordDiag("FED server '${sName ?: si}' (remote=$isRemote, id=$rsid, reachable=$reachable): ${sLibs.length()} libraries")
+                    recordDiag("FED server '$sName' (remote=$isRemote, id=$rsid, reachable=$reachable, locked=$serverLocked): ${sLibs.length()} libraries")
+                    if (sLibs.length() == 0) {
+                        // Server returned empty libraries: check whether it looks locked even if the flag key is unknown.
+                        recordDiag("FED server '$sName' keys=${srv.keys().asSequence().joinToString(",")}")
+                    }
                     for (li in 0 until sLibs.length()) {
                         val o = sLibs.optJSONObject(li) ?: continue
                         val id = o.optInt("id", o.optInt("library_id", -1))
@@ -262,15 +360,34 @@ object ShyniApi {
                             type = type,
                             itemCount = count,
                             remoteServerId = rsid,
-                            remoteServerName = if (isRemote) (sName ?: "원격 서버") else null,
+                            remoteServerName = if (isRemote) sName else null,
                             baseUrl = if (isRemote) baseUrl else null,
                             reachable = reachable,
-                            federatedId = firstString(o, "federated_id")
+                            federatedId = firstString(o, "federated_id"),
+                            locked = serverLocked || isLockedObject(o)
                         )
                     }
                 }
                 recordDiag("FED parsed servers=$serverCount, libraries=${libs.size}")
             }
+            // Also probe /federation/servers: locked servers may be omitted from the federated
+            // libraries payload entirely and only listed here (with a lock/password flag).
+            runCatching { call("/federation/servers") }.getOrNull()?.let { fsRaw ->
+                val arr = extractArray(fsRaw, "servers", "items", "data")
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val info = parseFedServerObject(o)
+                    val exists = snap.any {
+                        (info.serverId != null && it.serverId == info.serverId) ||
+                            (info.name.isNotBlank() && it.name == info.name)
+                    }
+                    if (!exists) {
+                        snap += info
+                        recordDiag("FS extra server '${info.name}' id=${info.serverId} locked=${info.locked} reachable=${info.reachable} keys=${o.keys().asSequence().joinToString(",")}")
+                    }
+                }
+            }
+            federationSnapshot = snap
         }
 
         // 2. Fallback to /libraries if federated returned nothing

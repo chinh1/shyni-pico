@@ -198,7 +198,8 @@ private fun ShyniPanelApp(
                                 vm.selectLibrary(lib)
                             }
                         },
-                        onOpenItem = vm::openItem
+                        onOpenItem = vm::openItem,
+                        onUnlockServer = { id, pw, cb -> vm.unlockFedServer(id, pw, cb) }
                     )
                     PanelTab.SEARCH -> SearchScreen(state, onQueryChange = vm::updateSearchQuery, onSearch = vm::runSearch, onOpenItem = vm::openItem)
                     PanelTab.SETTINGS -> SettingsScreen(state, vm, onLaunchVr = onLaunchVr, onLaunch2D = onLaunch2D)
@@ -441,9 +442,84 @@ private fun HomeScreen(
 private fun LibrariesScreen(
     state: MainUiState,
     onSelectLib: (com.shynivr.pico.data.LibraryInfo) -> Unit,
-    onOpenItem: (MediaItem) -> Unit
+    onOpenItem: (MediaItem) -> Unit,
+    onUnlockServer: (Int, String, (Boolean, String) -> Unit) -> Unit = { _, _, _ -> }
 ) {
-    val groups = state.libraries.groupBy { it.serverKey }
+    var unlockTarget by remember { mutableStateOf<com.shynivr.pico.data.FedServerInfo?>(null) }
+    var unlockPassword by remember { mutableStateOf("") }
+    var unlockError by remember { mutableStateOf<String?>(null) }
+    var unlocking by remember { mutableStateOf(false) }
+
+    // Server sections: prefer the federation snapshot because password-locked servers are listed
+    // there with zero libraries; fall back to grouping the libraries we have.
+    val sections: List<Pair<com.shynivr.pico.data.FedServerInfo, List<com.shynivr.pico.data.LibraryInfo>>> =
+        if (state.fedServers.isNotEmpty()) {
+            state.fedServers.map { srv -> srv to state.libraries.filter { it.serverKey == srv.key } }
+        } else {
+            state.libraries.groupBy { it.serverKey }.map { (_, libs) ->
+                val first = libs.first()
+                com.shynivr.pico.data.FedServerInfo(
+                    serverId = first.remoteServerId,
+                    name = first.serverLabel,
+                    remote = first.remoteServerId != null,
+                    reachable = libs.all { it.reachable },
+                    libraryCount = libs.size
+                ) to libs
+            }
+        }
+
+    unlockTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { if (!unlocking) { unlockTarget = null; unlockError = null; unlockPassword = "" } },
+            containerColor = CinemaColors.Surface,
+            title = { Text("${target.name} 잠금 해제", color = CinemaColors.TextPrimary) },
+            text = {
+                Column {
+                    Text(
+                        "이 서버는 비밀번호가 필요합니다. 입력하면 서버의 라이브러리를 불러옵니다.",
+                        color = CinemaColors.TextSecondary,
+                        fontSize = 14.sp
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    OutlinedTextField(
+                        value = unlockPassword,
+                        onValueChange = { unlockPassword = it },
+                        label = { Text("비밀번호") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    unlockError?.let {
+                        Text(it, color = CinemaColors.Danger, fontSize = 13.sp, modifier = Modifier.padding(top = 8.dp))
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = unlockPassword.isNotEmpty() && !unlocking && target.serverId != null,
+                    onClick = {
+                        val id = target.serverId ?: return@Button
+                        unlocking = true
+                        unlockError = null
+                        onUnlockServer(id, unlockPassword) { ok, msg ->
+                            unlocking = false
+                            if (ok) {
+                                unlockTarget = null
+                                unlockPassword = ""
+                                unlockError = null
+                            } else {
+                                unlockError = msg
+                            }
+                        }
+                    }
+                ) { Text(if (unlocking) "확인 중..." else "잠금 해제") }
+            },
+            dismissButton = {
+                TextButton(onClick = { unlockTarget = null; unlockError = null; unlockPassword = "" }) { Text("취소") }
+            }
+        )
+    }
+
     Row(modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 12.dp)) {
         // Left sidebar: every connected server, all of its libraries grouped under it
         Column(
@@ -466,29 +542,73 @@ private fun LibrariesScreen(
                 modifier = Modifier.fillMaxSize(),
                 verticalArrangement = Arrangement.spacedBy(3.dp)
             ) {
-                groups.forEach { (serverKey, libs) ->
-                    val serverLabel = libs.firstOrNull()?.serverLabel ?: "내 서버"
-                    val offline = libs.any { !it.reachable }
+                sections.forEach { (srv, libs) ->
+                    val serverKey = srv.key
+                    val serverLabel = srv.name.ifBlank { "내 서버" }
+                    val offline = !srv.reachable || libs.any { !it.reachable }
+                    val isLocked = srv.locked || libs.any { it.locked }
+                    val needsUnlock = srv.remote && srv.serverId != null && (isLocked || libs.isEmpty())
                     item(key = "hdr_$serverKey") {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.padding(start = 8.dp, top = 12.dp, bottom = 4.dp, end = 8.dp)
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 8.dp, top = 12.dp, bottom = 4.dp, end = 8.dp)
                         ) {
                             Box(
                                 modifier = Modifier
                                     .size(9.dp)
                                     .clip(RoundedCornerShape(5.dp))
-                                    .background(if (offline) Color(0xFFB4544A) else Color(0xFFF5A623))
+                                    .background(
+                                        when {
+                                            offline -> Color(0xFFB4544A)
+                                            isLocked -> Color(0xFF9B7BD4)
+                                            else -> Color(0xFFF5A623)
+                                        }
+                                    )
                             )
                             Spacer(Modifier.width(8.dp))
                             Text(
-                                text = if (offline) "$serverLabel (오프라인)" else serverLabel,
-                                color = Color(0xFFF5A623),
+                                text = when {
+                                    offline -> "$serverLabel (오프라인)"
+                                    isLocked -> "$serverLabel (잠금)"
+                                    else -> serverLabel
+                                },
+                                color = if (isLocked) Color(0xFFB9A2EA) else Color(0xFFF5A623),
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.Bold,
                                 maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
                             )
+                        }
+                    }
+                    if (needsUnlock) {
+                        item(key = "unlock_$serverKey") {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 4.dp, vertical = 2.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(Color(0xFF2A2140))
+                                    .clickable {
+                                        unlockError = null
+                                        unlockPassword = ""
+                                        unlockTarget = srv
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 12.dp)
+                            ) {
+                                Text(
+                                    text = "잠금 해제 (비밀번호 입력)",
+                                    color = Color(0xFFD6C6FF),
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
                         }
                     }
                     items(libs, key = { "lib_${it.remoteServerId ?: 0}_${it.id}" }) { lib ->

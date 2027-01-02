@@ -38,6 +38,7 @@ data class MainUiState(
     val loggedIn: Boolean = false,
     val homeSections: List<HomeSection> = emptyList(),
     val libraries: List<LibraryInfo> = emptyList(),
+    val fedServers: List<com.shynivr.pico.data.FedServerInfo> = emptyList(),
     val selectedLibrary: LibraryInfo? = null,
     val libraryItems: List<MediaItem> = emptyList(),
     val searchQuery: String = "",
@@ -160,6 +161,7 @@ class MainViewModel : ViewModel() {
                         loading = false,
                         loggedIn = true,
                         libraries = libs,
+                        fedServers = ShyniApi.getFederationSnapshot(),
                         homeSections = sections,
                         selectedLibrary = it.selectedLibrary ?: firstLib,
                         libraryItems = if (it.selectedLibrary == null) firstItems else it.libraryItems
@@ -178,7 +180,7 @@ class MainViewModel : ViewModel() {
                 val libs = ShyniApi.getLibraries()
                 val sel = libs.firstOrNull()
                 val items = if (sel != null) ShyniApi.getLibraryItems(sel) else emptyList()
-                _state.update { it.copy(loading = false, libraries = libs, selectedLibrary = sel, libraryItems = items) }
+                _state.update { it.copy(loading = false, libraries = libs, fedServers = ShyniApi.getFederationSnapshot(), selectedLibrary = sel, libraryItems = items) }
             } catch (e: Exception) {
                 _state.update { it.copy(loading = false, error = e.message) }
             }
@@ -193,6 +195,32 @@ class MainViewModel : ViewModel() {
                 _state.update { it.copy(loading = false, libraryItems = items) }
             } catch (e: Exception) {
                 _state.update { it.copy(loading = false, error = e.message) }
+            }
+        }
+    }
+
+    /** Unlocks a password-protected federated ("spoiler") server and reloads its libraries. */
+    fun unlockFedServer(serverId: Int, password: String, onResult: (Boolean, String) -> Unit) {
+        viewModelScope.launch {
+            _state.update { it.copy(loading = true, error = null, statusMessage = null) }
+            try {
+                val msg = ShyniApi.unlockFederationServer(serverId, password)
+                val libs = ShyniApi.getLibraries(forceRefresh = true)
+                val sections = ShyniApi.getHomeSections()
+                _state.update {
+                    it.copy(
+                        loading = false,
+                        libraries = libs,
+                        fedServers = ShyniApi.getFederationSnapshot(),
+                        homeSections = sections,
+                        statusMessage = msg,
+                        error = null
+                    )
+                }
+                onResult(true, msg)
+            } catch (e: Exception) {
+                _state.update { it.copy(loading = false, error = e.message) }
+                onResult(false, e.message ?: "잠금 해제 실패")
             }
         }
     }

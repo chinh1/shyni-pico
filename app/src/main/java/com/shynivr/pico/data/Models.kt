@@ -65,7 +65,8 @@ data class LibraryInfo(
     val remoteServerName: String? = null,
     val baseUrl: String? = null,
     val reachable: Boolean = true,
-    val federatedId: String? = null
+    val federatedId: String? = null,
+    val locked: Boolean = false
 ) {
     /** Grouping key for the server this library belongs to. */
     val serverKey: String get() = remoteServerId?.let { "r$it" } ?: "local"
@@ -77,6 +78,18 @@ data class LibraryInfo(
             "music", "audio", "audiobook", "audiobooks",
             "book", "books", "comic", "comics", "manga", "novel", "photo", "photos"
         )
+}
+
+/** A server entry from /libraries/federated (may be listed with no libraries when password-locked). */
+data class FedServerInfo(
+    val serverId: Int?,
+    val name: String,
+    val remote: Boolean,
+    val locked: Boolean = false,
+    val reachable: Boolean = true,
+    val libraryCount: Int = 0
+) {
+    val key: String get() = serverId?.let { "r$it" } ?: "local"
 }
 
 @Serializable
