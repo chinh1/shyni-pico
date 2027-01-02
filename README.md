@@ -49,6 +49,8 @@
 
 `chinh1/Shyniamp`와 동일한 인증/스트림 규격(`/auth/login`, `/auth/login/totp`, `/libraries`, `/libraries/federated`, `/home/sections`, `/stream-ticket/{partId}`, `/playback/progress`)을 사용하며, 영상 엔드포인트(`/libraries/{id}/movies`, `/shows`, `/seasons`, `/episodes`, `/subtitles/{partId}`)를 연동합니다.
 
+**PIN 잠금(스포일러) 서버:** 공식 Shyni Windows 클라이언트와 동일한 `spoiler/client/servers`, `spoiler/client/servers/{id}/token`, `spoiler/client/status`, `spoiler/client/unlock`(`{pin}`), `spoiler/client/libraries`, `spoiler/client/refresh`, `spoiler/client/lock` 프로토콜과 `X-Shyni-Spoiler` 헤더를 사용합니다. 라이브러리 탭에서 PIN 서버의 잠금을 해제하면 해당 서버의 비공개 라이브러리가 일반 라이브러리와 함께 표시되고, 목록·상세·재생·자막·포스터·시청 위치 전송까지 같은 세션으로 동작합니다.
+
 ## 빌드 방법 (GitHub Actions)
 
 이 저장소를 GitHub(`main` 브랜치)에 푸시하면 `.github/workflows/android.yml`이 자동으로:

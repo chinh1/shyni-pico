@@ -11,6 +11,8 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
+import java.time.OffsetDateTime
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 /**
@@ -36,16 +38,6 @@ object ShyniApi {
     @Volatile
     private var federationSnapshot: List<FedServerInfo> = emptyList()
     fun getFederationSnapshot(): List<FedServerInfo> = federationSnapshot
-
-    // Best-effort password-unlock endpoints for password-protected ("spoiler") federated servers.
-    private val unlockEndpointPaths = listOf(
-        "/federation/servers/%d/unlock",
-        "/federation/servers/%d/verify-password",
-        "/federation/servers/%d/verify",
-        "/federation/servers/%d/auth",
-        "/federation/servers/%d/password",
-        "/federation/servers/%d/access"
-    )
 
     private fun isLockedObject(o: JSONObject): Boolean {
         val boolKeys = listOf(
@@ -84,41 +76,252 @@ object ShyniApi {
         )
     }
 
-    /**
-     * Tries to unlock a password-protected federated server. The Shyni server API shape for
-     * locked servers is not documented in Shyniamp, so several likely endpoint/body variants
-     * are attempted and the first HTTP success wins. Returns the server's message.
-     */
-    suspend fun unlockFederationServer(serverId: Int, password: String): String = withContext(Dispatchers.IO) {
-        var lastErr: Exception? = null
-        val bodies = listOf(
-            JSONObject().put("password", password).toString(),
-            JSONObject().put("pin", password).toString(),
-            JSONObject().put("server_id", serverId).put("password", password).toString()
-        )
-        val paths = unlockEndpointPaths.map { it.format(serverId) } + listOf("/federation/unlock", "/federation/servers/unlock")
-        for (path in paths) {
-            for (body in bodies) {
-                try {
-                    val raw = call(path, method = "POST", bodyJson = body)
-                    val msg = runCatching {
-                        val j = JSONObject(raw)
-                        firstString(j, "message", "detail", "status") ?: "잠금 해제됨"
-                    }.getOrElse { "잠금 해제됨" }
-                    recordDiag("UNLOCK ok: $path")
-                    librariesCache = null
-                    return@withContext msg
-                } catch (e: ApiException) {
-                    lastErr = e
-                    recordDiag("UNLOCK $path -> ${e.message}")
-                    // Wrong password / forbidden: stop trying other body variants on this path
-                    if (e.statusCode == 401 || e.statusCode == 403) break
-                } catch (e: Exception) {
-                    lastErr = e
+    // ---- PIN-locked ("spoiler") private libraries ----
+    // Mirrors Shyni.Windows' ShyniApiClient:
+    //   GET  spoiler/client/servers              -> [{server_id, server_name, base_url, remote, available}]
+    //   POST spoiler/client/servers/{id}/token   -> {token}                 (remote spoiler servers only)
+    //   GET  spoiler/client/status               -> {pin_enabled}
+    //   POST spoiler/client/unlock {pin}         -> {token, expires_in, idle_timeout_seconds, ...}
+    //   GET  spoiler/client/libraries            -> {libraries:[...]}       (X-Shyni-Spoiler: token)
+    //   POST spoiler/client/refresh              -> fresh grant             (X-Shyni-Spoiler)
+    //   POST spoiler/client/lock                 -> ends the visit          (X-Shyni-Spoiler)
+    private class PrivateSession(
+        val visitId: String,
+        val serverId: String,
+        val serverName: String,
+        val baseUrl: String,
+        val bearer: String,
+        val spoilerToken: String,
+        var expiresAtMs: Long,
+        var maxExpiresAtMs: Long,
+        var idleTimeoutMs: Long,
+        var lastRefreshAttemptMs: Long,
+        val libraries: List<LibraryInfo>
+    )
+
+    @Volatile private var privateSession: PrivateSession? = null
+    @Volatile private var spoilerServers: List<SpoilerServerInfo> = emptyList()
+    private val spoilerLock = Any()
+
+    private fun parseSpoilerServers(raw: String): List<SpoilerServerInfo> {
+        val arr = extractArray(raw, "servers", "items", "data")
+        val out = mutableListOf<SpoilerServerInfo>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val sid = firstString(o, "server_id", "id") ?: continue
+            val name = firstString(o, "server_name", "name") ?: sid
+            val base = firstString(o, "base_url", "server_url", "peer_base_url")?.trimEnd('/').orEmpty()
+            val remote = o.optBoolean("remote", false)
+            val available = if (o.has("available")) o.optBoolean("available", true) else true
+            out += SpoilerServerInfo(serverId = sid, name = name, baseUrl = base, remote = remote, available = available)
+        }
+        return out
+    }
+
+    /** Fetches spoiler/client/servers; keeps the last snapshot if the request fails. */
+    private fun fetchSpoilerServers(): List<SpoilerServerInfo> {
+        val raw = try {
+            call("spoiler/client/servers")
+        } catch (e: Exception) {
+            recordDiag("SPOILER servers fail: ${e.message}")
+            return spoilerServers
+        }
+        val list = parseSpoilerServers(raw)
+        spoilerServers = list
+        recordDiag("SPOILER servers=${list.size}: ${list.joinToString { "${it.serverId}/${it.name}(remote=${it.remote},avail=${it.available})" }}")
+        return list
+    }
+
+    private fun parseIsoMs(s: String?): Long? {
+        if (s.isNullOrBlank()) return null
+        return runCatching { OffsetDateTime.parse(s.trim()).toInstant().toEpochMilli() }.getOrNull()
+    }
+
+    private fun lockSessionBlocking(s: PrivateSession) {
+        runCatching {
+            val req = buildRequest(
+                "${s.baseUrl}/spoiler/client/lock", "POST", s.bearer, null,
+                spoilerToken = s.spoilerToken, emptyBody = true
+            )
+            okHttp.newCall(req).execute().close()
+        }
+    }
+
+    private fun canExtend(s: PrivateSession): Boolean = s.expiresAtMs < s.maxExpiresAtMs - 1000L
+
+    private fun tryRefreshPrivate(s: PrivateSession) {
+        synchronized(spoilerLock) {
+            if (privateSession !== s) return
+            s.lastRefreshAttemptMs = System.currentTimeMillis()
+            try {
+                val raw = requestOwner(s.baseUrl, s.bearer, s.spoilerToken, "spoiler/client/refresh", "POST", null, emptyBody = true)
+                val g = runCatching { JSONObject(raw) }.getOrNull() ?: return
+                val now = System.currentTimeMillis()
+                val expSec = g.optLong("expires_in", 1800L).coerceIn(1L, 28_800L)
+                val idleSec = g.optLong("idle_timeout_seconds", 1800L).coerceIn(60L, 28_800L)
+                s.expiresAtMs = (now + expSec * 1000L).coerceAtMost(s.maxExpiresAtMs)
+                s.idleTimeoutMs = idleSec * 1000L
+                recordDiag("SPOILER refreshed (expires in ${expSec}s)")
+            } catch (e: ApiException) {
+                if (e.statusCode == 403) {
+                    s.expiresAtMs = 0L
+                } else if (e.statusCode == 404 || e.statusCode == 405) {
+                    // Server does not support grant extension: use the grant until it expires.
+                    s.maxExpiresAtMs = s.expiresAtMs
                 }
+                recordDiag("SPOILER refresh fail ${e.statusCode}: ${e.message}")
+            } catch (e: Exception) {
+                recordDiag("SPOILER refresh fail: ${e.message}")
             }
         }
-        throw ApiException(lastErr?.message ?: "잠금 해제에 실패했습니다.")
+    }
+
+    /** Returns the active private session, refreshing its grant when it is close to expiry. */
+    private fun currentPrivateSession(): PrivateSession {
+        val s = privateSession ?: throw ApiException("PIN 잠금을 먼저 해제해 주세요.", 403)
+        val now = System.currentTimeMillis()
+        if (now >= s.expiresAtMs) {
+            if (canExtend(s) && now - s.lastRefreshAttemptMs >= 5_000L) tryRefreshPrivate(s)
+            if (System.currentTimeMillis() >= s.expiresAtMs) {
+                throw ApiException("PIN 잠금이 해제되었습니다. 라이브러리 탭에서 PIN을 다시 입력해 주세요.", 403)
+            }
+        } else if (canExtend(s) && s.expiresAtMs - now < s.idleTimeoutMs / 2 && now - s.lastRefreshAttemptMs >= 60_000L) {
+            tryRefreshPrivate(s)
+        }
+        return s
+    }
+
+    private fun requestOwner(
+        base: String,
+        bearer: String,
+        spoilerToken: String?,
+        path: String,
+        method: String = "GET",
+        bodyJson: String? = null,
+        emptyBody: Boolean = false
+    ): String {
+        val req = buildRequest("${base.trimEnd('/')}$path", method, bearer, bodyJson, spoilerToken, emptyBody)
+        okHttp.newCall(req).execute().use { resp ->
+            val text = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) throw parseError(text, resp.code, path)
+            return text
+        }
+    }
+
+    /**
+     * Unlocks a PIN-protected ("spoiler") library server and loads its private libraries.
+     * @param serverHintId server_id from spoiler/client/servers, if already known
+     * @param serverName display name, used to match the spoiler server when the id is unknown
+     */
+    suspend fun unlockPrivateServer(serverHintId: String?, serverName: String?, pin: String): String = withContext(Dispatchers.IO) {
+        val servers = fetchSpoilerServers()
+        val server = servers.firstOrNull { !serverHintId.isNullOrBlank() && it.serverId == serverHintId }
+            ?: servers.firstOrNull { it.available && !serverName.isNullOrBlank() && it.name.equals(serverName, ignoreCase = true) }
+            ?: servers.firstOrNull { it.available && !serverName.isNullOrBlank() && (it.name.contains(serverName, true) || serverName.contains(it.name, true)) }
+            ?: servers.singleOrNull { it.available }
+            ?: throw ApiException("PIN 잠긴 서버를 찾지 못했습니다. 설정 → 서버 응답 진단으로 [SPOILER] 줄을 확인해 주세요.")
+        if (!server.available) throw ApiException("'${server.name}' 서버에 연결할 수 없습니다.")
+
+        val base: String
+        val bearer: String
+        if (server.remote) {
+            val homeBase = PrefsStore.serverUrl.trimEnd('/')
+            val homeTok = ensureToken()
+            val enc = URLEncoder.encode(server.serverId, "UTF-8")
+            val raw = try {
+                val req = buildRequest("$homeBase/spoiler/client/servers/$enc/token", "POST", homeTok, null, emptyBody = true)
+                okHttp.newCall(req).execute().use { resp ->
+                    val text = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) throw parseError(text, resp.code, "spoiler/client/servers/$enc/token")
+                    text
+                }
+            } catch (e: ApiException) {
+                throw ApiException("원격 서버 토큰을 받지 못했습니다: ${e.message}", e.statusCode)
+            }
+            val j = runCatching { JSONObject(raw) }.getOrNull()
+            val tok = j?.let { firstString(it, "token", "access_token") }
+                ?: throw ApiException("원격 서버 토큰을 받지 못했습니다.")
+            base = server.baseUrl.ifBlank { j?.let { firstString(it, "base_url", "peer_base_url")?.trimEnd('/') }.orEmpty() }
+            if (base.isBlank()) throw ApiException("PIN 서버의 주소를 알 수 없습니다.")
+            bearer = tok
+        } else {
+            base = PrefsStore.serverUrl.trimEnd('/')
+            bearer = ensureToken()
+        }
+
+        val statusRaw = requestOwner(base, bearer, null, "spoiler/client/status")
+        val pinEnabled = runCatching { JSONObject(statusRaw).optBoolean("pin_enabled", false) }.getOrDefault(false)
+        if (!pinEnabled) throw ApiException("계정 설정에서 PIN을 먼저 설정해 주세요.")
+
+        val unlockBody = JSONObject().put("pin", pin).toString()
+        val unlockRaw = try {
+            requestOwner(base, bearer, null, "spoiler/client/unlock", "POST", unlockBody)
+        } catch (e: ApiException) {
+            throw when (e.statusCode) {
+                401, 403 -> ApiException("PIN이 올바르지 않습니다.")
+                429 -> ApiException("PIN 입력 시도가 너무 많습니다. 잠시 후 다시 시도해 주세요.")
+                else -> e
+            }
+        }
+        val grant = runCatching { JSONObject(unlockRaw) }.getOrNull()
+            ?: throw ApiException("PIN 응답을 해석하지 못했습니다.")
+        val token = firstString(grant, "token")
+            ?: throw ApiException("PIN 응답을 해석하지 못했습니다.")
+
+        val libsRaw = requestOwner(base, bearer, token, "spoiler/client/libraries")
+        val libsArr = extractArray(libsRaw, "libraries", "items", "data")
+        val now = System.currentTimeMillis()
+        val expSec = grant.optLong("expires_in", 1800L).coerceIn(1L, 28_800L)
+        val idleSec = grant.optLong("idle_timeout_seconds", 1800L).coerceIn(60L, 28_800L)
+        val expiresAtMs = now + expSec * 1000L
+        val maxExpiresAtMs = run {
+            val e = parseIsoMs(firstString(grant, "expires_at"))
+            val m = parseIsoMs(firstString(grant, "max_expires_at"))
+            if (e != null && m != null) now + expSec * 1000L + (m - e).coerceIn(0L, 8 * 3_600_000L)
+            else now + 8 * 3_600_000L
+        }
+        val libs = mutableListOf<LibraryInfo>()
+        for (i in 0 until libsArr.length()) {
+            val o = libsArr.optJSONObject(i) ?: continue
+            val id = o.optInt("id", o.optInt("library_id", -1))
+            if (id < 0) continue
+            val name = firstString(o, "name", "title", "label") ?: "Library $id"
+            val type = firstString(o, "type", "kind", "library_type") ?: "movies"
+            val count = o.optInt("item_count", o.optInt("count", 0))
+            libs += LibraryInfo(
+                id = id,
+                name = name,
+                type = type,
+                itemCount = count,
+                baseUrl = base,
+                locked = false,
+                private = true,
+                privateServerId = server.serverId,
+                privateServerName = server.name
+            )
+        }
+
+        val previous: PrivateSession?
+        synchronized(spoilerLock) {
+            previous = privateSession
+            privateSession = PrivateSession(
+                visitId = UUID.randomUUID().toString(),
+                serverId = server.serverId,
+                serverName = server.name,
+                baseUrl = base,
+                bearer = bearer,
+                spoilerToken = token,
+                expiresAtMs = expiresAtMs,
+                maxExpiresAtMs = maxExpiresAtMs,
+                idleTimeoutMs = idleSec * 1000L,
+                lastRefreshAttemptMs = now,
+                libraries = libs
+            )
+        }
+        previous?.let { lockSessionBlocking(it) }
+        librariesCache = null
+        recordDiag("SPOILER unlock ok server=${server.serverId} libs=${libs.size}")
+        "${server.name} 잠금 해제됨"
     }
 
     // Last diagnostic snapshot for on-headset troubleshooting (no secrets/passwords stored)
@@ -154,6 +357,8 @@ object ShyniApi {
         }
         probe("FED", "/libraries/federated", limit = 2400)
         probe("FS", "/federation/servers", limit = 1200)
+        probe("SPOILER", "/spoiler/client/servers", limit = 1200)
+        probe("SPOILER-ST", "/spoiler/client/status", limit = 400)
         probe("LIB", "/libraries")
         probe("HOME", "/home/sections")
         val libs = runCatching { getLibraries(forceRefresh = true) }.getOrDefault(emptyList())
@@ -170,6 +375,11 @@ object ShyniApi {
         PrefsStore.authTokenOwner = ""
         fedTokens.clear()
         librariesCache = null
+        synchronized(spoilerLock) {
+            privateSession?.let { lockSessionBlocking(it) }
+            privateSession = null
+        }
+        spoilerServers = emptyList()
         federationSnapshot = emptyList()
     }
 
@@ -390,6 +600,33 @@ object ShyniApi {
             federationSnapshot = snap
         }
 
+        // 1b. PIN-locked ("spoiler") servers + currently unlocked private libraries.
+        val spoilerList = fetchSpoilerServers()
+        if (spoilerList.isNotEmpty()) {
+            val active = privateSession?.takeIf { System.currentTimeMillis() < it.expiresAtMs }
+            val snap = federationSnapshot.toMutableList()
+            // The spoiler server hides its libraries from /libraries/federated under the same
+            // name (e.g. "AV"); replace that empty entry with the PIN-aware one.
+            for (srv in spoilerList) {
+                val activeLibs = active?.takeIf { it.serverId == srv.serverId }?.libraries.orEmpty()
+                snap.removeAll { !it.spoiler && it.name.equals(srv.name, ignoreCase = true) }
+                snap.removeAll { it.spoiler && it.spoilerServerId == srv.serverId }
+                snap += FedServerInfo(
+                    serverId = null,
+                    name = srv.name,
+                    remote = srv.remote,
+                    locked = activeLibs.isEmpty(),
+                    reachable = srv.available,
+                    libraryCount = activeLibs.size,
+                    spoiler = true,
+                    spoilerServerId = srv.serverId,
+                    available = srv.available
+                )
+                if (activeLibs.isNotEmpty()) libs += activeLibs
+            }
+            federationSnapshot = snap
+        }
+
         // 2. Fallback to /libraries if federated returned nothing
         if (libs.isEmpty()) {
             val raw = call("/libraries")
@@ -407,10 +644,8 @@ object ShyniApi {
 
         val videoLibs = libs
             .filter { it.isVideoLibrary }
-            .distinctBy { "${it.remoteServerId ?: 0}:${it.id}" }
-        if (videoLibs.isNotEmpty()) {
-            librariesCache = now to videoLibs
-        }
+            .distinctBy { "${it.serverKey}:${it.id}" }
+        librariesCache = now to videoLibs
         videoLibs
     }
 
@@ -478,7 +713,7 @@ object ShyniApi {
                 val out = mutableListOf<MediaItem>()
                 for (i in 0 until arr.length()) {
                     val o = arr.optJSONObject(i) ?: continue
-                    parseMediaItem(o, lib.id, lib.remoteServerId, lib.baseUrl, defaultKind = defaultKind)?.let {
+                    parseMediaItem(o, lib.id, lib.remoteServerId, lib.baseUrl, defaultKind = defaultKind, private = lib.private)?.let {
                         out += it
                     }
                 }
@@ -543,7 +778,7 @@ object ShyniApi {
                     val o = arr.optJSONObject(i) ?: continue
                     val kind = firstString(o, "kind", "type", "media_type").orEmpty().lowercase()
                     if (kind in setOf("track", "album", "artist", "book", "comic", "audiobook")) continue
-                    parseMediaItem(o, lib.id, lib.remoteServerId, lib.baseUrl)?.let { results += it }
+                    parseMediaItem(o, lib.id, lib.remoteServerId, lib.baseUrl, private = lib.private)?.let { results += it }
                 }
             }
         }
@@ -554,7 +789,7 @@ object ShyniApi {
         val raw = runCatching { callFor(item.ref, "/libraries/${item.libraryId}/movies/${item.id}") }.getOrNull()
             ?: return@withContext item
         val o = runCatching { JSONObject(raw) }.getOrNull() ?: return@withContext item
-        parseMediaItem(o, item.libraryId, item.remoteServerId, item.remoteBaseUrl, defaultKind = "movie") ?: item
+        parseMediaItem(o, item.libraryId, item.remoteServerId, item.remoteBaseUrl, defaultKind = "movie", private = item.private) ?: item
     }
 
     suspend fun getSeasons(show: MediaItem): List<SeasonInfo> = withContext(Dispatchers.IO) {
@@ -586,20 +821,34 @@ object ShyniApi {
         val list = mutableListOf<MediaItem>()
         for (i in 0 until arr.length()) {
             val o = arr.optJSONObject(i) ?: continue
-            parseMediaItem(o, show.libraryId, show.remoteServerId, show.remoteBaseUrl, defaultKind = "episode")?.let {
-                list += it.copy(showId = show.id)
+            parseMediaItem(o, show.libraryId, show.remoteServerId, show.remoteBaseUrl, defaultKind = "episode", private = show.private)?.let {
+                list += it.copy(showId = show.id, private = show.private)
             }
         }
         list.sortedWith(compareBy({ it.seasonNumber ?: 0 }, { it.episodeNumber ?: 0 }, { it.id }))
     }
 
     suspend fun resolvePlayback(item: MediaItem): ResolvedPlayback = withContext(Dispatchers.IO) {
-        val base = if (item.ref.isRemote) peerBase(item.ref) else PrefsStore.serverUrl
-        val tok = if (item.ref.isRemote) fedBrowseToken(item.ref) else ensureToken()
-        val headers = mapOf(
-            "Authorization" to "Bearer $tok",
-            "X-Device-Id" to PrefsStore.deviceId
-        )
+        val priv = if (item.ref.private) currentPrivateSession() else null
+        val base = when {
+            priv != null -> priv.baseUrl
+            item.ref.isRemote -> peerBase(item.ref)
+            else -> PrefsStore.serverUrl
+        }
+        val tok = when {
+            priv != null -> priv.bearer
+            item.ref.isRemote -> fedBrowseToken(item.ref)
+            else -> ensureToken()
+        }
+        val spoilerTok = priv?.spoilerToken
+        val headers = buildMap {
+            put("Authorization", "Bearer $tok")
+            put("X-Device-Id", PrefsStore.deviceId)
+            if (!spoilerTok.isNullOrBlank()) {
+                put("X-Shyni-Spoiler", spoilerTok)
+                put("Cache-Control", "no-store")
+            }
+        }
 
         // 1. Resolve primary partId, viewItemId, libraryViewId, librarySectionId, filename
         var partId = item.partId
@@ -717,6 +966,7 @@ object ShyniApi {
             authToken = tok,
             deviceId = PrefsStore.deviceId,
             isRemote = item.ref.isRemote,
+            spoilerToken = spoilerTok.orEmpty(),
             detectedProjection = proj,
             detectedStereo = stereo
         )
@@ -768,7 +1018,8 @@ object ShyniApi {
         partId: Int?,
         positionMs: Long,
         durationMs: Long,
-        state: String // "playing", "paused", "stopped"
+        state: String, // "playing", "paused", "stopped"
+        spoilerToken: String = ""
     ) = withContext(Dispatchers.IO) {
         if (serverBaseUrl.isBlank() || authToken.isBlank() || itemId <= 0) return@withContext
         val body = JSONObject().apply {
@@ -783,28 +1034,70 @@ object ShyniApi {
             }
             put("state", state)
         }
-        val req = Request.Builder()
+        val rb = Request.Builder()
             .url("${serverBaseUrl.trimEnd('/')}/playback/progress")
             .addHeader("Authorization", "Bearer $authToken")
             .addHeader("X-Device-Id", deviceId)
             .post(body.toString().toRequestBody(jsonMediaType))
-            .build()
+        if (spoilerToken.isNotBlank()) {
+            rb.addHeader("X-Shyni-Spoiler", spoilerToken)
+            rb.header("Cache-Control", "no-store")
+        }
+        val req = rb.build()
         runCatching { okHttp.newCall(req).execute().close() }
     }
 
     // ---- Internal HTTP / Federation helpers ----
 
-    private fun buildRequest(url: String, method: String, token: String?, bodyJson: String?): Request {
+    /** Auth headers needed to load artwork/subtitles for the given URL (home, federated or private). */
+    fun imageHeaders(url: String): Map<String, String> {
+        val headers = mutableMapOf<String, String>()
+        val homeBase = PrefsStore.serverUrl.trimEnd('/')
+        val ps = privateSession
+        if (ps != null && System.currentTimeMillis() < ps.expiresAtMs && ps.baseUrl.isNotEmpty() && url.startsWith(ps.baseUrl)) {
+            headers["Authorization"] = "Bearer ${ps.bearer}"
+            headers["X-Device-Id"] = PrefsStore.deviceId
+            headers["X-Shyni-Spoiler"] = ps.spoilerToken
+            headers["Cache-Control"] = "no-store"
+        } else if (homeBase.isNotEmpty() && url.startsWith(homeBase)) {
+            val tok = getCurrentToken()
+            if (tok.isNotEmpty()) {
+                headers["Authorization"] = "Bearer $tok"
+                headers["X-Device-Id"] = PrefsStore.deviceId
+            }
+        }
+        return headers
+    }
+
+    private fun buildRequest(
+        url: String,
+        method: String,
+        token: String?,
+        bodyJson: String?,
+        spoilerToken: String? = null,
+        emptyBody: Boolean = false
+    ): Request {
         val builder = Request.Builder()
             .url(url)
             .addHeader("X-Device-Id", PrefsStore.deviceId)
         if (!token.isNullOrBlank()) {
             builder.addHeader("Authorization", "Bearer $token")
         }
+        if (!spoilerToken.isNullOrBlank()) {
+            builder.addHeader("X-Shyni-Spoiler", spoilerToken)
+            builder.header("Cache-Control", "no-store")
+        }
         when (method.uppercase()) {
             "GET" -> builder.get()
             "DELETE" -> builder.delete()
-            else -> builder.method(method.uppercase(), (bodyJson ?: "{}").toRequestBody(jsonMediaType))
+            else -> {
+                val body = when {
+                    bodyJson != null -> bodyJson.toRequestBody(jsonMediaType)
+                    emptyBody -> ByteArray(0).toRequestBody(null)
+                    else -> "{}".toRequestBody(jsonMediaType)
+                }
+                builder.method(method.uppercase(), body)
+            }
         }
         return builder.build()
     }
@@ -879,6 +1172,15 @@ object ShyniApi {
     }
 
     private fun callForBlocking(ref: LibRef, path: String, method: String = "GET", bodyJson: String? = null, retry: Boolean = true): String {
+        if (ref.private) {
+            val s = currentPrivateSession()
+            val req = buildRequest("${s.baseUrl.trimEnd('/')}$path", method, s.bearer, bodyJson, s.spoilerToken)
+            okHttp.newCall(req).execute().use { resp ->
+                val text = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) throw parseError(text, resp.code, path)
+                return text
+            }
+        }
         if (!ref.isRemote) return call(path, method, bodyJson)
         val base = peerBase(ref)
         val tok = fedBrowseToken(ref, force = !retry)
@@ -898,7 +1200,8 @@ object ShyniApi {
         defaultLibId: Int,
         remoteServerId: Int?,
         remoteBaseUrl: String?,
-        defaultKind: String = "movie"
+        defaultKind: String = "movie",
+        private: Boolean = false
     ): MediaItem? {
         val id = firstInt(o, "id", "metadata_item_id", "item_id", "media_id", "view_item_id")
         if (id <= 0) return null
@@ -948,12 +1251,13 @@ object ShyniApi {
             filename = file,
             resolutionLabel = firstString(o, "resolution", "video_resolution", "edition"),
             codecLabel = firstString(o, "video_codec", "codec"),
-            remoteServerId = remoteServerId ?: o.optInt("remote_server_id", -1).takeIf { it > 0 },
-            remoteBaseUrl = remoteBaseUrl,
+            remoteServerId = if (private) null else (remoteServerId ?: o.optInt("remote_server_id", -1).takeIf { it > 0 }),
+            remoteBaseUrl = if (private) (remoteBaseUrl ?: PrefsStore.serverUrl) else remoteBaseUrl,
             seasonNumber = seasonNum,
             episodeNumber = epNum,
             viewItemId = firstInt(o, "view_item_id").takeIf { it > 0 },
-            librarySectionId = firstInt(o, "library_section_id").takeIf { it > 0 }
+            librarySectionId = firstInt(o, "library_section_id").takeIf { it > 0 },
+            private = private
         )
     }
 

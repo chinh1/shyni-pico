@@ -50,9 +50,10 @@ data class ServerProfile(
 data class LibRef(
     val lib: Int,
     val remoteServerId: Int? = null,
-    val baseUrl: String? = null
+    val baseUrl: String? = null,
+    val private: Boolean = false
 ) {
-    val isRemote: Boolean get() = remoteServerId != null
+    val isRemote: Boolean get() = remoteServerId != null && !private
 }
 
 @Serializable
@@ -66,13 +67,31 @@ data class LibraryInfo(
     val baseUrl: String? = null,
     val reachable: Boolean = true,
     val federatedId: String? = null,
-    val locked: Boolean = false
+    val locked: Boolean = false,
+    val private: Boolean = false,
+    val privateServerId: String? = null,
+    val privateServerName: String? = null
 ) {
     /** Grouping key for the server this library belongs to. */
-    val serverKey: String get() = remoteServerId?.let { "r$it" } ?: "local"
-    val serverLabel: String get() = remoteServerName?.takeIf { it.isNotBlank() } ?: "내 서버"
+    val serverKey: String
+        get() = when {
+            private -> "p_${privateServerId.orEmpty()}"
+            remoteServerId != null -> "r$remoteServerId"
+            else -> "local"
+        }
+    val serverLabel: String
+        get() = when {
+            private -> privateServerName?.takeIf { it.isNotBlank() } ?: "PIN 서버"
+            else -> remoteServerName?.takeIf { it.isNotBlank() } ?: "내 서버"
+        }
 
-    val ref: LibRef get() = LibRef(lib = id, remoteServerId = remoteServerId, baseUrl = baseUrl)
+    val ref: LibRef
+        get() = LibRef(
+            lib = id,
+            remoteServerId = if (private) null else remoteServerId,
+            baseUrl = baseUrl,
+            private = private
+        )
     val isVideoLibrary: Boolean
         get() = type.lowercase() !in setOf(
             "music", "audio", "audiobook", "audiobooks",
@@ -80,17 +99,32 @@ data class LibraryInfo(
         )
 }
 
-/** A server entry from /libraries/federated (may be listed with no libraries when password-locked). */
+/** A server entry from /libraries/federated or spoiler/client/servers (PIN-locked private libraries). */
+@Serializable
 data class FedServerInfo(
     val serverId: Int?,
     val name: String,
     val remote: Boolean,
     val locked: Boolean = false,
     val reachable: Boolean = true,
-    val libraryCount: Int = 0
+    val libraryCount: Int = 0,
+    val spoiler: Boolean = false,
+    val spoilerServerId: String? = null,
+    val available: Boolean = true
 ) {
-    val key: String get() = serverId?.let { "r$it" } ?: "local"
+    val key: String
+        get() = if (spoiler) "p_${spoilerServerId.orEmpty()}" else serverId?.let { "r$it" } ?: "local"
 }
+
+/** Entry from GET spoiler/client/servers. */
+@Serializable
+data class SpoilerServerInfo(
+    val serverId: String,
+    val name: String,
+    val baseUrl: String = "",
+    val remote: Boolean = false,
+    val available: Boolean = true
+)
 
 @Serializable
 data class MediaItem(
@@ -116,9 +150,16 @@ data class MediaItem(
     val seasonNumber: Int? = null,
     val episodeNumber: Int? = null,
     val viewItemId: Int? = null,
-    val librarySectionId: Int? = null
+    val librarySectionId: Int? = null,
+    val private: Boolean = false
 ) {
-    val ref: LibRef get() = LibRef(lib = libraryId, remoteServerId = remoteServerId, baseUrl = remoteBaseUrl)
+    val ref: LibRef
+        get() = LibRef(
+            lib = libraryId,
+            remoteServerId = if (private) null else remoteServerId,
+            baseUrl = remoteBaseUrl,
+            private = private
+        )
     val progressFraction: Float
         get() = if (durationSec > 1.0) (progressSec / durationSec).toFloat().coerceIn(0f, 1f) else 0f
     val isShow: Boolean get() = kind.lowercase() in setOf("show", "series", "tv")
@@ -167,6 +208,7 @@ data class ResolvedPlayback(
     val authToken: String = "",
     val deviceId: String = "",
     val isRemote: Boolean = false,
+    val spoilerToken: String = "",
     val detectedProjection: VrProjection = VrProjection.CURVED,
     val detectedStereo: VrStereoMode = VrStereoMode.MONO
 )

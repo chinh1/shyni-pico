@@ -199,12 +199,16 @@ class MainViewModel : ViewModel() {
         }
     }
 
-    /** Unlocks a password-protected federated ("spoiler") server and reloads its libraries. */
-    fun unlockFedServer(serverId: Int, password: String, onResult: (Boolean, String) -> Unit) {
+    /** Unlocks a PIN-protected ("spoiler") library server and reloads its libraries. */
+    fun unlockFedServer(
+        server: com.shynivr.pico.data.FedServerInfo,
+        pin: String,
+        onResult: (Boolean, String) -> Unit
+    ) {
         viewModelScope.launch {
             _state.update { it.copy(loading = true, error = null, statusMessage = null) }
             try {
-                val msg = ShyniApi.unlockFederationServer(serverId, password)
+                val msg = ShyniApi.unlockPrivateServer(server.spoilerServerId, server.name, pin)
                 val libs = ShyniApi.getLibraries(forceRefresh = true)
                 val sections = ShyniApi.getHomeSections()
                 _state.update {
@@ -214,7 +218,8 @@ class MainViewModel : ViewModel() {
                         fedServers = ShyniApi.getFederationSnapshot(),
                         homeSections = sections,
                         statusMessage = msg,
-                        error = null
+                        error = null,
+                        selectedLibrary = it.selectedLibrary ?: libs.firstOrNull()
                     )
                 }
                 onResult(true, msg)

@@ -22,12 +22,7 @@ object ImageCache {
         return withContext(Dispatchers.IO) {
             runCatching {
                 val builder = Request.Builder().url(u)
-                val base = PrefsStore.serverUrl
-                val tok = ShyniApi.getCurrentToken()
-                if (tok.isNotEmpty() && base.isNotEmpty() && u.startsWith(base)) {
-                    builder.addHeader("Authorization", "Bearer $tok")
-                    builder.addHeader("X-Device-Id", PrefsStore.deviceId)
-                }
+                for ((k, v) in ShyniApi.imageHeaders(u)) builder.header(k, v)
                 ShyniApi.okHttp.newCall(builder.build()).execute().use { resp ->
                     if (!resp.isSuccessful) return@withContext null
                     val bytes = resp.body?.bytes() ?: return@withContext null

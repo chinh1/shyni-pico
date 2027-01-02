@@ -33,7 +33,8 @@ object PlaybackReporter {
                     partId = pb.partId,
                     positionMs = positionMs,
                     durationMs = dur,
-                    state = state
+                    state = state,
+                    spoilerToken = pb.spoilerToken
                 )
             }
         }

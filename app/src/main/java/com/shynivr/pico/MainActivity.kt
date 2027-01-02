@@ -31,6 +31,7 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
@@ -64,6 +65,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -199,7 +201,7 @@ private fun ShyniPanelApp(
                             }
                         },
                         onOpenItem = vm::openItem,
-                        onUnlockServer = { id, pw, cb -> vm.unlockFedServer(id, pw, cb) }
+                        onUnlockServer = { srv, pw, cb -> vm.unlockFedServer(srv, pw, cb) }
                     )
                     PanelTab.SEARCH -> SearchScreen(state, onQueryChange = vm::updateSearchQuery, onSearch = vm::runSearch, onOpenItem = vm::openItem)
                     PanelTab.SETTINGS -> SettingsScreen(state, vm, onLaunchVr = onLaunchVr, onLaunch2D = onLaunch2D)
@@ -443,7 +445,7 @@ private fun LibrariesScreen(
     state: MainUiState,
     onSelectLib: (com.shynivr.pico.data.LibraryInfo) -> Unit,
     onOpenItem: (MediaItem) -> Unit,
-    onUnlockServer: (Int, String, (Boolean, String) -> Unit) -> Unit = { _, _, _ -> }
+    onUnlockServer: (com.shynivr.pico.data.FedServerInfo, String, (Boolean, String) -> Unit) -> Unit = { _, _, _ -> }
 ) {
     var unlockTarget by remember { mutableStateOf<com.shynivr.pico.data.FedServerInfo?>(null) }
     var unlockPassword by remember { mutableStateOf("") }
@@ -476,7 +478,7 @@ private fun LibrariesScreen(
             text = {
                 Column {
                     Text(
-                        "이 서버는 비밀번호가 필요합니다. 입력하면 서버의 라이브러리를 불러옵니다.",
+                        "이 서버는 PIN으로 잠겨 있습니다. PIN을 입력하면 서버의 라이브러리를 불러옵니다.",
                         color = CinemaColors.TextSecondary,
                         fontSize = 14.sp
                     )
@@ -484,9 +486,10 @@ private fun LibrariesScreen(
                     OutlinedTextField(
                         value = unlockPassword,
                         onValueChange = { unlockPassword = it },
-                        label = { Text("비밀번호") },
+                        label = { Text("PIN") },
                         singleLine = true,
                         visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
                         modifier = Modifier.fillMaxWidth()
                     )
                     unlockError?.let {
@@ -496,12 +499,11 @@ private fun LibrariesScreen(
             },
             confirmButton = {
                 Button(
-                    enabled = unlockPassword.isNotEmpty() && !unlocking && target.serverId != null,
+                    enabled = unlockPassword.isNotEmpty() && !unlocking && target.spoiler && target.spoilerServerId != null,
                     onClick = {
-                        val id = target.serverId ?: return@Button
                         unlocking = true
                         unlockError = null
-                        onUnlockServer(id, unlockPassword) { ok, msg ->
+                        onUnlockServer(target, unlockPassword) { ok, msg ->
                             unlocking = false
                             if (ok) {
                                 unlockTarget = null
@@ -547,7 +549,7 @@ private fun LibrariesScreen(
                     val serverLabel = srv.name.ifBlank { "내 서버" }
                     val offline = !srv.reachable || libs.any { !it.reachable }
                     val isLocked = srv.locked || libs.any { it.locked }
-                    val needsUnlock = srv.remote && srv.serverId != null && (isLocked || libs.isEmpty())
+                    val needsUnlock = srv.spoiler && srv.available && srv.spoilerServerId != null && (isLocked || libs.isEmpty())
                     item(key = "hdr_$serverKey") {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -600,7 +602,7 @@ private fun LibrariesScreen(
                                     .padding(horizontal = 12.dp, vertical = 12.dp)
                             ) {
                                 Text(
-                                    text = "잠금 해제 (비밀번호 입력)",
+                                    text = "잠금 해제 (PIN 입력)",
                                     color = Color(0xFFD6C6FF),
                                     fontSize = 14.sp,
                                     fontWeight = FontWeight.Bold,
@@ -611,9 +613,9 @@ private fun LibrariesScreen(
                             }
                         }
                     }
-                    items(libs, key = { "lib_${it.remoteServerId ?: 0}_${it.id}" }) { lib ->
+                    items(libs, key = { "lib_${it.serverKey}_${it.id}" }) { lib ->
                         val selected = state.selectedLibrary?.id == lib.id &&
-                            state.selectedLibrary?.remoteServerId == lib.remoteServerId
+                            state.selectedLibrary?.serverKey == lib.serverKey
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier
