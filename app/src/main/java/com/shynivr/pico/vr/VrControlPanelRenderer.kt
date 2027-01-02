@@ -17,8 +17,8 @@ import com.shynivr.pico.data.VrStereoMode
  * Supports laser-pointer hover glow & click hit-testing across:
  *   - Playback + interactive seek bar + Volume (- / +)
  *   - Audio track cycling, Subtitle cycling, Playback speed, Theater dim, Sharpness
- *   - Projection modes (Flat / Curved / 180° / 360°) & Stereo modes (2D / SBS / OU / Swaps)
- *   - Screen geometry (Size / Distance / Height / Curvature)
+ *   - Projection modes (Flat / Curved / 180° / 360° / Fisheye 180°) & Stereo modes (2D / SBS / OU / Swaps)
+ *   - Screen geometry (Size / Distance / Height / Curvature), passthrough, lock-to-head
  */
 class VrControlPanelRenderer(
     private val width: Int = 1440,
@@ -36,6 +36,8 @@ class VrControlPanelRenderer(
         data object CycleSpeed : UiEvent()
         data object CycleDim : UiEvent()
         data object CycleSharpness : UiEvent()
+        data object TogglePassthrough : UiEvent()
+        data object ToggleLockToHead : UiEvent()
         data object Recenter : UiEvent()
         data object HidePanel : UiEvent()
         data object ExitTo2D : UiEvent()
@@ -64,6 +66,8 @@ class VrControlPanelRenderer(
         val distance: Float = 3.0f,
         val heightOffset: Float = 0.0f,
         val curvature: Float = 0.38f,
+        val passthrough: Boolean = false,
+        val lockToHead: Boolean = false,
         val pointerU: Float = 0f,
         val pointerV: Float = 0f,
         val pointerHover: Boolean = false
@@ -150,8 +154,15 @@ class VrControlPanelRenderer(
     private fun buildButtons(st: PanelState): List<HitButton> {
         val list = mutableListOf<HitButton>()
 
-        // Top-right Exit button
+        // Top-right Exit button + Passthrough toggle
         list += HitButton("exit", RectF(width - 216f, 26f, width - 44f, 84f), "2D 나가기", danger = true, event = UiEvent.ExitTo2D)
+        list += HitButton(
+            "passthrough",
+            RectF(width - 456f, 26f, width - 228f, 84f),
+            if (st.passthrough) "패스스루 ON" else "패스스루 OFF",
+            active = st.passthrough,
+            event = UiEvent.TogglePassthrough
+        )
 
         // Row 1: Playback + Volume + Recenter + Hide
         val r1y = 186f
@@ -183,11 +194,11 @@ class VrControlPanelRenderer(
         // Row 3: Projection
         val r3y = 382f
         val r3h = 62f
-        var x = 186f
+        var x = 170f
         VrProjection.entries.forEach { proj ->
-            val w = 166f
+            val w = 236f
             list += HitButton("proj_${proj.id}", RectF(x, r3y, x + w, r3y + r3h), proj.label, active = st.projection == proj, event = UiEvent.SetProjection(proj))
-            x += w + 14f
+            x += w + 10f
         }
 
         // Row 4: Stereo 3D
@@ -195,10 +206,17 @@ class VrControlPanelRenderer(
         val r4h = 62f
         x = 186f
         VrStereoMode.entries.forEach { stereo ->
-            val w = 196f
+            val w = 186f
             list += HitButton("stereo_${stereo.id}", RectF(x, r4y, x + w, r4y + r4h), stereo.label, active = st.stereo == stereo, event = UiEvent.SetStereo(stereo))
-            x += w + 14f
+            x += w + 10f
         }
+        list += HitButton(
+            "lock_head",
+            RectF(1170f, r4y, width - 48f, r4y + r4h),
+            if (st.lockToHead) "화면 고정 ON" else "화면 고정 OFF",
+            active = st.lockToHead,
+            event = UiEvent.ToggleLockToHead
+        )
 
         // Row 5: Geometry adjustments (unmistakable steps!)
         val r5y = 556f
@@ -213,6 +231,15 @@ class VrControlPanelRenderer(
         addAdjust("curve", 1080f, UiEvent.AdjustCurve(-0.15f), UiEvent.AdjustCurve(0.15f))
 
         return list
+    }
+
+    /** Returns the seek fraction (0..1) if the panel point lies on the seek bar, else null. */
+    fun seekFraction(u: Float, v: Float): Float? {
+        val px = u * width
+        val py = v * height
+        val touchArea = RectF(seekBarRect.left, seekBarRect.top - 26f, seekBarRect.right, seekBarRect.bottom + 26f)
+        if (!touchArea.contains(px, py)) return null
+        return ((px - seekBarRect.left) / seekBarRect.width()).coerceIn(0f, 1f)
     }
 
     fun hitTest(u: Float, v: Float, state: PanelState): UiEvent? {
@@ -238,9 +265,10 @@ class VrControlPanelRenderer(
         canvas.drawRoundRect(card, 36f, 36f, borderPaint)
 
         // Header
-        val safeTitle = if (st.title.length > 38) st.title.take(37) + "…" else st.title
+        // Time readout is right-aligned at x = width - 486, so the 36sp title gets ~16 chars.
+        val safeTitle = if (st.title.length > 17) st.title.take(16) + "…" else st.title
         canvas.drawText(safeTitle, 48f, 66f, titlePaint)
-        canvas.drawText("${formatMs(st.positionMs)}  /  ${formatMs(st.durationMs)}", width - 246f, 64f, timePaint)
+        canvas.drawText("${formatMs(st.positionMs)}  /  ${formatMs(st.durationMs)}", width - 486f, 64f, timePaint)
 
         // Seek bar
         val barRect = RectF(48f, 126f, width - 48f, 144f)

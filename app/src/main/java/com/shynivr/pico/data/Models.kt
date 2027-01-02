@@ -10,7 +10,8 @@ enum class VrProjection(val id: Int, val label: String) {
     FLAT(0, "평면"),
     CURVED(1, "커브드"),
     VR180(2, "180°"),
-    VR360(3, "360°");
+    VR360(3, "360°"),
+    FISHEYE(4, "피시 180°");
 
     companion object {
         fun fromId(id: Int): VrProjection = entries.firstOrNull { it.id == id } ?: CURVED
@@ -162,7 +163,12 @@ data class VrPreferences(
     val subtitleSizeSp: Float = 36f,
     val subtitleBottomMargin: Float = 0.12f,
     val cinemaDimLevel: Float = 0.65f,    // 0.0 (lounge) .. 1.0 (pitch black void)
-    val sharpness: Float = 0.35f          // 0.0 .. 1.0 (CAS unsharp)
+    val sharpness: Float = 0.35f,         // 0.0 .. 1.0 (CAS unsharp)
+    val passthrough: Boolean = false,     // XR ALPHA_BLEND passthrough background (device permitting)
+    val lockToHead: Boolean = false,      // flat/curved screen follows the head instead of the world
+    val screenTiltDeg: Float = 0f,        // screen pitch in degrees (-30 .. 30)
+    val saturation: Float = 1.0f,         // 0.0 (grayscale) .. 1.5
+    val colorTemp: Float = 0.0f           // -1.0 (cool) .. 1.0 (warm)
 )
 
 class ApiException(override val message: String, val statusCode: Int = 0) : Exception(message)

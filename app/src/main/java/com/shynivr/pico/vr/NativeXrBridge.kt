@@ -13,7 +13,7 @@ class NativeXrBridge(
     interface Listener {
         fun onCreateVideoSurface(textureId: Int)
         fun onUpdateVideoFrame()
-        fun onPanelPointer(u: Float, v: Float, hovered: Boolean, clicked: Boolean)
+        fun onPanelPointer(u: Float, v: Float, hovered: Boolean, clicked: Boolean, pressed: Boolean)
         fun onControllerAction(action: Int)
         fun onXrInitFailed(reason: String)
         fun onXrSessionActive(active: Boolean)
@@ -30,8 +30,17 @@ class NativeXrBridge(
         heightOffset: Float,
         curvature: Float,
         cinemaDim: Float,
-        panelVisible: Boolean
-    ) = nativeSetConfig(projection, stereo, distance, scale, heightOffset, curvature, cinemaDim, panelVisible)
+        panelVisible: Boolean,
+        passthrough: Boolean,
+        lockToHead: Boolean,
+        subtitleMargin: Float,
+        tiltDeg: Float,
+        saturation: Float,
+        colorTemp: Float
+    ) = nativeSetConfig(
+        projection, stereo, distance, scale, heightOffset, curvature, cinemaDim, panelVisible,
+        passthrough, lockToHead, subtitleMargin, tiltDeg, saturation, colorTemp
+    )
 
     fun setVideoSize(width: Int, height: Int, aspect: Float) = nativeSetVideoSize(width, height, aspect)
     fun setSharpness(sharpness: Float) = nativeSetSharpness(sharpness)
@@ -48,8 +57,8 @@ class NativeXrBridge(
     fun onUpdateVideoFrame() = listener.onUpdateVideoFrame()
 
     @Suppress("unused")
-    fun onPanelPointer(u: Float, v: Float, hovered: Boolean, clicked: Boolean) =
-        listener.onPanelPointer(u, v, hovered, clicked)
+    fun onPanelPointer(u: Float, v: Float, hovered: Boolean, clicked: Boolean, pressed: Boolean) =
+        listener.onPanelPointer(u, v, hovered, clicked, pressed)
 
     @Suppress("unused")
     fun onControllerAction(action: Int) = listener.onControllerAction(action)
@@ -70,7 +79,13 @@ class NativeXrBridge(
         heightOffset: Float,
         curvature: Float,
         cinemaDim: Float,
-        panelVisible: Boolean
+        panelVisible: Boolean,
+        passthrough: Boolean,
+        lockToHead: Boolean,
+        subtitleMargin: Float,
+        tiltDeg: Float,
+        saturation: Float,
+        colorTemp: Float
     )
     private external fun nativeSetVideoSize(width: Int, height: Int, aspect: Float)
     private external fun nativeSetSharpness(sharpness: Float)

@@ -65,6 +65,14 @@ struct Mat4 {
         return r;
     }
 
+    static Mat4 rotateX(float rad) {
+        Mat4 r = identity();
+        float c = std::cos(rad), s = std::sin(rad);
+        r.m[5] = c; r.m[9] = -s;
+        r.m[6] = s; r.m[10] = c;
+        return r;
+    }
+
     static Mat4 fromQuatAndPos(const XrQuaternionf& q, const XrVector3f& p) {
         float x2 = q.x + q.x, y2 = q.y + q.y, z2 = q.z + q.z;
         float xx = q.x * x2, xy = q.x * y2, xz = q.x * z2;

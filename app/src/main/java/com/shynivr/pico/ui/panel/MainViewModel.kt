@@ -271,9 +271,38 @@ class MainViewModel : ViewModel() {
         )
     }
 
-    fun saveVrPrefs(vr: VrPreferences) {
-        PrefsStore.saveVrPrefs(vr)
-        _state.update { it.copy(vrPrefs = vr, statusMessage = "VR 기본 설정이 저장되었습니다.") }
+    /**
+     * Merges the settings-screen fields into the latest stored preferences instead of
+     * overwriting the whole object, so values changed inside the :vr player process
+     * (dim, sharpness, passthrough, projection during playback, ...) are preserved.
+     */
+    fun saveVrPrefs(
+        projectionId: Int? = null,
+        stereoId: Int? = null,
+        screenDistance: Float? = null,
+        screenScale: Float? = null,
+        curvature: Float? = null,
+        screenTiltDeg: Float? = null,
+        saturation: Float? = null,
+        colorTemp: Float? = null,
+        subtitleSizeSp: Float? = null,
+        subtitleBottomMargin: Float? = null
+    ) {
+        val current = PrefsStore.loadVrPrefs()
+        val updated = current.copy(
+            projectionId = projectionId ?: current.projectionId,
+            stereoId = stereoId ?: current.stereoId,
+            screenDistance = screenDistance ?: current.screenDistance,
+            screenScale = screenScale ?: current.screenScale,
+            curvature = curvature ?: current.curvature,
+            screenTiltDeg = screenTiltDeg ?: current.screenTiltDeg,
+            saturation = saturation ?: current.saturation,
+            colorTemp = colorTemp ?: current.colorTemp,
+            subtitleSizeSp = subtitleSizeSp ?: current.subtitleSizeSp,
+            subtitleBottomMargin = subtitleBottomMargin ?: current.subtitleBottomMargin
+        )
+        PrefsStore.saveVrPrefs(updated)
+        _state.update { it.copy(vrPrefs = updated, statusMessage = "VR 기본 설정이 저장되었습니다.") }
     }
 
     fun runDiagnostics() {

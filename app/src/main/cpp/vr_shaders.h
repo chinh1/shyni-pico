@@ -19,17 +19,46 @@ in vec2 vUv;
 uniform samplerExternalOES uTex;
 uniform int uEye;        // 0 = left, 1 = right
 uniform int uStereoMode; // 0=MONO, 1=SBS, 2=OU, 3=SBS_SWAP, 4=OU_SWAP
+uniform int uProjection; // 0=FLAT, 1=CURVED, 2=VR180, 3=VR360, 4=FISHEYE_180
+uniform float uFisheyeFov; // full fisheye field of view in radians (PI = 180 deg)
 uniform vec2 uTexelSize; // 1.0 / videoResolution
 uniform float uSharpness; // 0.0 .. 1.0 (CAS-style unsharp)
+uniform float uSaturation; // 0.0 (grayscale) .. 1.0 (normal) .. 1.5
+uniform vec3 uColorGain;   // white-balance gain (1,1,1 = neutral)
 out vec4 fragColor;
 
-vec2 mapEyeUv(vec2 uv, int eye, int mode) {
+const float kPi = 3.14159265358979;
+
+vec2 mapEyeUv(vec2 uv, int eye, int mode, int proj, float fishFov) {
     int effEye = eye;
     if (mode == 3 || mode == 4) effEye = 1 - eye;
+    bool isSbs = (mode == 1 || mode == 3);
+    bool isOu = (mode == 2 || mode == 4);
+
+    if (proj == 4) {
+        // VR180 fisheye: the mesh uv is a hemisphere equirect (u = lon, v = lat, v=1 top).
+        // Convert it to a circular fisheye sample position inside the eye's sub-rect.
+        vec2 l = uv;
+        if (isSbs) l.x = clamp(uv.x * 2.0 - (effEye == 0 ? 0.0 : 1.0), 0.0, 1.0);
+        if (isOu)  l.y = clamp(uv.y * 2.0 - (effEye == 0 ? 1.0 : 0.0), 0.0, 1.0);
+        float lon = (l.x - 0.5) * kPi;
+        float lat = (l.y - 0.5) * kPi;
+        float cl = cos(lat);
+        vec3 dir = vec3(sin(lon) * cl, sin(lat), cos(lon) * cl);
+        float theta = acos(clamp(dir.z, -1.0, 1.0));
+        float r = theta / max(0.001, fishFov * 0.5);
+        float phi = atan(dir.y, dir.x);
+        vec2 f = vec2(0.5 + 0.5 * r * cos(phi), 0.5 + 0.5 * r * sin(phi));
+        vec2 outUv = f;
+        if (isSbs) outUv.x = (f.x + (effEye == 0 ? 0.0 : 1.0)) * 0.5;
+        if (isOu)  outUv.y = (f.y + (effEye == 0 ? 1.0 : 0.0)) * 0.5;
+        return outUv;
+    }
+
     vec2 outUv = uv;
-    if (mode == 1 || mode == 3) {
+    if (isSbs) {
         outUv.x = uv.x * 0.5 + (effEye == 1 ? 0.5 : 0.0);
-    } else if (mode == 2 || mode == 4) {
+    } else if (isOu) {
         // Top-bottom (OU): left eye is the top half of the frame (v = 1 is the top).
         outUv.y = uv.y * 0.5 + (effEye == 0 ? 0.5 : 0.0);
     }
@@ -37,7 +66,7 @@ vec2 mapEyeUv(vec2 uv, int eye, int mode) {
 }
 
 void main() {
-    vec2 uv = mapEyeUv(vUv, uEye, uStereoMode);
+    vec2 uv = mapEyeUv(vUv, uEye, uStereoMode, uProjection, uFisheyeFov);
     vec3 c = texture(uTex, uv).rgb;
     if (uSharpness > 0.01) {
         vec2 dx = vec2(uTexelSize.x, 0.0);
@@ -51,7 +80,10 @@ void main() {
         vec3 sharp = c + (c - blur) * (uSharpness * 1.15);
         c = clamp(sharp, 0.0, 1.0);
     }
-    fragColor = vec4(c, 1.0);
+    // Color grading: saturation around Rec.709 luma, then white-balance gain.
+    float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    c = mix(vec3(luma), c, uSaturation) * uColorGain;
+    fragColor = vec4(clamp(c, 0.0, 1.0), 1.0);
 }
 )";
 

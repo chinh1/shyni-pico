@@ -41,7 +41,8 @@ enum ProjectionMode : int {
     PROJ_FLAT = 0,
     PROJ_CURVED = 1,
     PROJ_VR180 = 2,
-    PROJ_VR360 = 3
+    PROJ_VR360 = 3,
+    PROJ_FISHEYE = 4
 };
 
 struct VrConfig {
@@ -53,10 +54,16 @@ struct VrConfig {
     float curvature = 0.38f;
     float cinemaDim = 0.65f;
     float sharpness = 0.35f;
+    float subtitleMargin = 0.12f; // 0..0.6, fraction of screen height above the bottom edge
+    float tiltDeg = 0.0f;         // screen pitch in degrees (negative = tilt down towards viewer)
+    float saturation = 1.0f;      // 0 (grayscale) .. 1.5
+    float colorTemp = 0.0f;       // -1 (cool) .. 0 (neutral) .. +1 (warm)
     float videoAspect = 16.0f / 9.0f;
     float videoTexW = 1920.0f;
     float videoTexH = 1080.0f;
     bool panelVisible = true;
+    bool passthrough = false;
+    bool lockToHead = false;
     bool dirtyMesh = true;
 };
 
@@ -167,6 +174,7 @@ public:
     XrSpace appSpace = XR_NULL_HANDLE;
     XrSessionState sessionState = XR_SESSION_STATE_UNKNOWN;
     bool sessionRunning = false;
+    bool supportsAlphaBlend = false;
 
     std::vector<XrViewConfigurationView> configViews;
     std::vector<SwapchainCtx> swapchains;
@@ -193,6 +201,7 @@ public:
     // GL resources
     GLuint videoProg = 0, panelProg = 0, colorProg = 0, floorProg = 0, backdropProg = 0;
     GLint uVideoMvp = -1, uVideoTexMatrix = -1, uVideoTex = -1, uVideoEye = -1, uVideoStereo = -1, uVideoTexel = -1, uVideoSharp = -1;
+    GLint uVideoProj = -1, uVideoFishFov = -1, uVideoSat = -1, uVideoGain = -1;
     GLint uPanelMvp = -1, uPanelTex = -1, uPanelAlpha = -1;
     GLint uColorMvp = -1, uColorVal = -1;
     GLint uFloorMvp = -1, uFloorDim = -1;
@@ -225,7 +234,7 @@ public:
         jclass cls = env->GetObjectClass(bridge);
         midCreateVideoSurface = env->GetMethodID(cls, "onCreateVideoSurface", "(I)V");
         midUpdateVideoFrame = env->GetMethodID(cls, "onUpdateVideoFrame", "()V");
-        midPanelPointer = env->GetMethodID(cls, "onPanelPointer", "(FFZZ)V");
+        midPanelPointer = env->GetMethodID(cls, "onPanelPointer", "(FFZZZ)V");
         midControllerAction = env->GetMethodID(cls, "onControllerAction", "(I)V");
         midXrInitFailed = env->GetMethodID(cls, "onXrInitFailed", "(Ljava/lang/String;)V");
         midXrSessionActive = env->GetMethodID(cls, "onXrSessionActive", "(Z)V");
@@ -362,6 +371,22 @@ private:
             notifyFailed(env, "VR 헤드셋 시스템을 찾지 못했습니다.");
             return false;
         }
+
+        // Check whether the runtime can composite our layers over passthrough (alpha blend).
+        uint32_t blendCount = 0;
+        if (XR_SUCCEEDED(xrEnumerateEnvironmentBlendModes(
+                xrInstance, xrSystemId, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,
+                0, &blendCount, nullptr)) && blendCount > 0) {
+            std::vector<XrEnvironmentBlendMode> blends(blendCount);
+            if (XR_SUCCEEDED(xrEnumerateEnvironmentBlendModes(
+                    xrInstance, xrSystemId, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,
+                    blendCount, &blendCount, blends.data()))) {
+                for (auto b : blends) {
+                    if (b == XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND) supportsAlphaBlend = true;
+                }
+            }
+        }
+        LOGI("XR environment blend modes: alphaBlend=%s", supportsAlphaBlend ? "yes" : "no");
 
         // Must query GLES graphics requirements before xrCreateSession
         PFN_xrGetOpenGLESGraphicsRequirementsKHR pfnGetGlesReq = nullptr;
@@ -569,6 +594,10 @@ private:
         uVideoStereo = glGetUniformLocation(videoProg, "uStereoMode");
         uVideoTexel = glGetUniformLocation(videoProg, "uTexelSize");
         uVideoSharp = glGetUniformLocation(videoProg, "uSharpness");
+        uVideoProj = glGetUniformLocation(videoProg, "uProjection");
+        uVideoFishFov = glGetUniformLocation(videoProg, "uFisheyeFov");
+        uVideoSat = glGetUniformLocation(videoProg, "uSaturation");
+        uVideoGain = glGetUniformLocation(videoProg, "uColorGain");
 
         panelProg = linkProgram(kPanelVertexShader, kPanelFragmentShader);
         uPanelMvp = glGetUniformLocation(panelProg, "uMvp");
@@ -648,7 +677,7 @@ private:
         } else if (c.projection == PROJ_CURVED) {
             buildCurvedScreen(screenMesh, w, h, c.curvature, false);
             buildCurvedScreen(bezelMesh, w + 0.08f, h + 0.08f, c.curvature, false);
-        } else if (c.projection == PROJ_VR180) {
+        } else if (c.projection == PROJ_VR180 || c.projection == PROJ_FISHEYE) {
             float rad = 8.0f / std::max(0.5f, c.scale * 0.75f);
             buildSphereMesh(screenMesh, rad, 180.0f, 64, 48);
         } else {
@@ -755,6 +784,7 @@ private:
             std::vector<XrCompositionLayerBaseHeader*> layers;
             XrCompositionLayerProjection projLayer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
             std::vector<XrCompositionLayerProjectionView> projViews;
+            bool passthroughActive = false;
 
             if (frameState.shouldRender) {
                 // Pull latest decoded video frame from Media3 SurfaceTexture
@@ -803,6 +833,8 @@ private:
                 Vec3 rayStart[2], rayEnd[2];
                 bool rayValid[2] = {false, false};
                 bool anyHover = false, anyClick = false;
+                bool handTriggerDown[2] = {false, false};
+                int bestHand = -1;
                 float bestU = 0.0f, bestV = 0.0f, bestDist = 999.0f;
 
                 if (actionSet != XR_NULL_HANDLE) {
@@ -863,6 +895,7 @@ private:
                         bool trig = readBool(triggerClickAction, handPaths[h]);
                         bool clicked = trig && !prevTrigger[h];
                         prevTrigger[h] = trig;
+                        handTriggerDown[h] = trig;
 
                         if (loc.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) {
                             Vec3 orig = {loc.pose.position.x, loc.pose.position.y, loc.pose.position.z};
@@ -879,6 +912,7 @@ private:
                                         bestDist = d;
                                         bestU = u;
                                         bestV = v;
+                                        bestHand = h;
                                         anyHover = true;
                                         if (clicked) anyClick = true;
                                     }
@@ -890,26 +924,45 @@ private:
                         }
                     }
                     if (localCfg.panelVisible && bridgeObj && midPanelPointer) {
-                        env->CallVoidMethod(bridgeObj, midPanelPointer, bestU, bestV, anyHover, anyClick);
+                        bool anyPressed = anyHover && bestHand >= 0 && handTriggerDown[bestHand];
+                        env->CallVoidMethod(bridgeObj, midPanelPointer, bestU, bestV,
+                                            anyHover ? JNI_TRUE : JNI_FALSE,
+                                            anyClick ? JNI_TRUE : JNI_FALSE,
+                                            anyPressed ? JNI_TRUE : JNI_FALSE);
                     }
                 }
 
                 // Render each eye
                 projViews.resize(outViewCount, {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW});
-                Mat4 screenModel = (localCfg.projection == PROJ_VR180 || localCfg.projection == PROJ_VR360)
-                    ? Mat4::rotateY(recenterYaw)
+                bool headLocked = localCfg.lockToHead &&
+                    (localCfg.projection == PROJ_FLAT || localCfg.projection == PROJ_CURVED);
+                Mat4 yawMat = Mat4::rotateY(recenterYaw);
+                // Head-locked mode anchors the flat/curved screen to the viewer's head pose.
+                Mat4 screenBase = headLocked
+                    ? Mat4::fromQuatAndPos(views[0].pose.orientation, views[0].pose.position)
+                    : yawMat;
+                Mat4 tiltMat = Mat4::rotateX(localCfg.tiltDeg * 0.0174532925f);
+                Mat4 screenModel = (localCfg.projection == PROJ_VR180 || localCfg.projection == PROJ_VR360 || localCfg.projection == PROJ_FISHEYE)
+                    ? yawMat
                     : Mat4::multiply(
-                        Mat4::rotateY(recenterYaw),
-                        Mat4::translation(0.0f, localCfg.heightOffset, -localCfg.distance)
+                        Mat4::multiply(
+                            screenBase,
+                            Mat4::translation(0.0f, localCfg.heightOffset, -localCfg.distance)
+                        ),
+                        tiltMat
                     );
                 Mat4 panelModel = Mat4::multiply(
                     Mat4::translation(panelPos.x, panelPos.y, panelPos.z),
                     Mat4::rotateY(recenterYaw)
                 );
+                // Subtitle overlay follows the configured bottom margin (0.12 = default position).
+                float subY = localCfg.heightOffset - 0.72f + (localCfg.subtitleMargin - 0.12f) * 3.0f;
                 Mat4 subModel = Mat4::multiply(
                     Mat4::rotateY(recenterYaw),
-                    Mat4::translation(0.0f, localCfg.heightOffset - 0.72f, -std::max(1.5f, localCfg.distance - 0.45f))
+                    Mat4::translation(0.0f, subY, -std::max(1.5f, localCfg.distance - 0.45f))
                 );
+
+                passthroughActive = localCfg.passthrough && supportsAlphaBlend;
 
                 for (uint32_t eye = 0; eye < outViewCount; ++eye) {
                     auto& sc = swapchains[eye];
@@ -922,8 +975,13 @@ private:
 
                     glBindFramebuffer(GL_FRAMEBUFFER, sc.fbos[imgIdx]);
                     glViewport(0, 0, sc.width, sc.height);
-                    float bg = 0.04f * (1.0f - localCfg.cinemaDim);
-                    glClearColor(bg, bg, bg * 1.3f, 1.0f);
+                    if (passthroughActive) {
+                        // Transparent background: alpha 0 shows passthrough behind our layers.
+                        glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+                    } else {
+                        float bg = 0.04f * (1.0f - localCfg.cinemaDim);
+                        glClearColor(bg, bg, bg * 1.3f, 1.0f);
+                    }
                     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
                     glEnable(GL_DEPTH_TEST);
 
@@ -931,8 +989,8 @@ private:
                     Mat4 projMat = Mat4::projectionFromFov(views[eye].fov, 0.05f, 100.0f);
                     Mat4 vp = Mat4::multiply(projMat, viewMat);
 
-                    // 0. Soft ambient cinema dome (hidden in 360 mode)
-                    if (localCfg.projection != PROJ_VR360 && backdropProg) {
+                    // 0. Soft ambient cinema dome (hidden in 360 mode and passthrough)
+                    if (!passthroughActive && localCfg.projection != PROJ_VR360 && backdropProg) {
                         glDepthMask(GL_FALSE);
                         glUseProgram(backdropProg);
                         Mat4 domeMvp = Mat4::multiply(vp, Mat4::rotateY(recenterYaw));
@@ -942,8 +1000,8 @@ private:
                         glDepthMask(GL_TRUE);
                     }
 
-                    // 1. Dark cinema stage floor with bounce glow (hidden in 360 mode)
-                    if (localCfg.projection != PROJ_VR360 && floorProg) {
+                    // 1. Dark cinema stage floor with bounce glow (hidden in 360 mode and passthrough)
+                    if (!passthroughActive && localCfg.projection != PROJ_VR360 && floorProg) {
                         glUseProgram(floorProg);
                         glUniformMatrix4fv(uFloorMvp, 1, GL_FALSE, vp.m);
                         glUniform1f(uFloorDim, localCfg.cinemaDim);
@@ -954,8 +1012,11 @@ private:
                     if ((localCfg.projection == PROJ_FLAT || localCfg.projection == PROJ_CURVED) && colorProg) {
                         glUseProgram(colorProg);
                         Mat4 bezelModel = Mat4::multiply(
-                            Mat4::rotateY(recenterYaw),
-                            Mat4::translation(0.0f, localCfg.heightOffset, -localCfg.distance - 0.03f)
+                            Mat4::multiply(
+                                screenBase,
+                                Mat4::translation(0.0f, localCfg.heightOffset, -localCfg.distance - 0.03f)
+                            ),
+                            tiltMat
                         );
                         Mat4 bezelMvp = Mat4::multiply(vp, bezelModel);
                         glUniformMatrix4fv(uColorMvp, 1, GL_FALSE, bezelMvp.m);
@@ -976,6 +1037,12 @@ private:
                         glUniform1i(uVideoStereo, localCfg.stereo);
                         glUniform2f(uVideoTexel, 1.0f / std::max(1.0f, localCfg.videoTexW), 1.0f / std::max(1.0f, localCfg.videoTexH));
                         glUniform1f(uVideoSharp, localCfg.sharpness);
+                        glUniform1i(uVideoProj, localCfg.projection);
+                        glUniform1f(uVideoFishFov, 3.14159265f);
+                        glUniform1f(uVideoSat, localCfg.saturation);
+                        // Warm (+1) lifts red / lowers blue, cool (-1) the opposite, luma preserved.
+                        float ct = localCfg.colorTemp;
+                        glUniform3f(uVideoGain, 1.0f + 0.12f * ct, 1.0f, 1.0f - 0.12f * ct);
                         screenMesh.draw();
                     }
 
@@ -1042,12 +1109,15 @@ private:
                 projLayer.space = appSpace;
                 projLayer.viewCount = static_cast<uint32_t>(projViews.size());
                 projLayer.views = projViews.data();
+                projLayer.layerFlags = passthroughActive ? XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT : 0;
                 layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&projLayer));
             }
 
             XrFrameEndInfo endInfo{XR_TYPE_FRAME_END_INFO};
             endInfo.displayTime = frameState.predictedDisplayTime;
-            endInfo.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+            endInfo.environmentBlendMode = passthroughActive
+                ? XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND
+                : XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
             endInfo.layerCount = static_cast<uint32_t>(layers.size());
             endInfo.layers = layers.empty() ? nullptr : layers.data();
             xrEndFrame(xrSession, &endInfo);
@@ -1156,7 +1226,8 @@ Java_com_shynivr_pico_vr_NativeXrBridge_nativeSetConfig(
     JNIEnv* /*env*/, jobject /*thiz*/,
     jint projection, jint stereo,
     jfloat distance, jfloat scale, jfloat heightOffset, jfloat curvature,
-    jfloat cinemaDim, jboolean panelVisible
+    jfloat cinemaDim, jboolean panelVisible, jboolean passthrough, jboolean lockToHead,
+    jfloat subtitleMargin, jfloat tiltDeg, jfloat saturation, jfloat colorTemp
 ) {
     if (!gEngine) return;
     std::lock_guard<std::mutex> lock(gEngine->cfgMutex);
@@ -1168,6 +1239,12 @@ Java_com_shynivr_pico_vr_NativeXrBridge_nativeSetConfig(
     gEngine->cfg.curvature = curvature;
     gEngine->cfg.cinemaDim = cinemaDim;
     gEngine->cfg.panelVisible = (panelVisible == JNI_TRUE);
+    gEngine->cfg.passthrough = (passthrough == JNI_TRUE);
+    gEngine->cfg.lockToHead = (lockToHead == JNI_TRUE);
+    gEngine->cfg.subtitleMargin = subtitleMargin;
+    gEngine->cfg.tiltDeg = tiltDeg;
+    gEngine->cfg.saturation = saturation;
+    gEngine->cfg.colorTemp = colorTemp;
     gEngine->cfg.dirtyMesh = true;
 }
 

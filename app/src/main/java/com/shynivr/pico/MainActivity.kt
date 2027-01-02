@@ -553,6 +553,11 @@ private fun SettingsScreen(
     var distance by remember(state.vrPrefs) { mutableFloatStateOf(state.vrPrefs.screenDistance) }
     var scale by remember(state.vrPrefs) { mutableFloatStateOf(state.vrPrefs.screenScale) }
     var curve by remember(state.vrPrefs) { mutableFloatStateOf(state.vrPrefs.curvature) }
+    var tilt by remember(state.vrPrefs) { mutableFloatStateOf(state.vrPrefs.screenTiltDeg) }
+    var saturation by remember(state.vrPrefs) { mutableFloatStateOf(state.vrPrefs.saturation) }
+    var colorTemp by remember(state.vrPrefs) { mutableFloatStateOf(state.vrPrefs.colorTemp) }
+    var subSize by remember(state.vrPrefs) { mutableFloatStateOf(state.vrPrefs.subtitleSizeSp) }
+    var subMargin by remember(state.vrPrefs) { mutableFloatStateOf(state.vrPrefs.subtitleBottomMargin) }
 
     Column(
         modifier = Modifier
@@ -660,15 +665,24 @@ private fun SettingsScreen(
             Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text("VR 극장 기본 설정", color = CinemaColors.TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
                 Text("기본 스크린 형태", color = CinemaColors.TextSecondary, fontSize = 13.sp)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    VrProjection.entries.forEach { p ->
-                        FilterChip(selected = projId == p.id, onClick = { projId = p.id }, label = { Text(p.label) })
+                // Wrap chips into rows of 3 so all projection modes fit on narrow screens.
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    VrProjection.entries.chunked(3).forEach { chunk ->
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            chunk.forEach { p ->
+                                FilterChip(selected = projId == p.id, onClick = { projId = p.id }, label = { Text(p.label) })
+                            }
+                        }
                     }
                 }
                 Text("기본 입체(3D) 방식", color = CinemaColors.TextSecondary, fontSize = 13.sp)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    VrStereoMode.entries.take(3).forEach { s ->
-                        FilterChip(selected = stereoId == s.id, onClick = { stereoId = s.id }, label = { Text(s.label) })
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    VrStereoMode.entries.take(3).chunked(3).forEach { chunk ->
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            chunk.forEach { s ->
+                                FilterChip(selected = stereoId == s.id, onClick = { stereoId = s.id }, label = { Text(s.label) })
+                            }
+                        }
                     }
                 }
                 Text("화면 거리: ${String.format("%.1f", distance)} m", color = CinemaColors.TextPrimary, fontSize = 14.sp)
@@ -677,15 +691,31 @@ private fun SettingsScreen(
                 Slider(value = scale, onValueChange = { scale = it }, valueRange = 0.4f..3.5f)
                 Text("곡률: ${String.format("%.0f", curve * 100)}%", color = CinemaColors.TextPrimary, fontSize = 14.sp)
                 Slider(value = curve, onValueChange = { curve = it }, valueRange = 0.0f..1.0f)
+                Text("화면 기울기: ${String.format("%+.0f", tilt)}° (음수 = 아래로 숙임)", color = CinemaColors.TextPrimary, fontSize = 14.sp)
+                Slider(value = tilt, onValueChange = { tilt = it }, valueRange = -30f..30f)
+                Text("색감 채도: ${String.format("%.2f", saturation)} (1.0 = 원본, 0 = 흑백)", color = CinemaColors.TextPrimary, fontSize = 14.sp)
+                Slider(value = saturation, onValueChange = { saturation = it }, valueRange = 0.0f..1.5f)
+                Text(
+                    "색온도: ${if (colorTemp < -0.05f) "차갑게 ${String.format("%.0f", -colorTemp * 100)}%" else if (colorTemp > 0.05f) "따뜻하게 ${String.format("%.0f", colorTemp * 100)}%" else "중립"}",
+                    color = CinemaColors.TextPrimary, fontSize = 14.sp
+                )
+                Slider(value = colorTemp, onValueChange = { colorTemp = it }, valueRange = -1.0f..1.0f)
+                Text("자막 크기: ${String.format("%.0f", subSize)}", color = CinemaColors.TextPrimary, fontSize = 14.sp)
+                Slider(value = subSize, onValueChange = { subSize = it }, valueRange = 20f..56f)
+                Text("자막 위치(하단 여백): ${String.format("%.0f", subMargin * 100)}%", color = CinemaColors.TextPrimary, fontSize = 14.sp)
+                Slider(value = subMargin, onValueChange = { subMargin = it }, valueRange = 0.0f..0.5f)
                 Button(onClick = {
                     vm.saveVrPrefs(
-                        state.vrPrefs.copy(
-                            projectionId = projId,
-                            stereoId = stereoId,
-                            screenDistance = distance,
-                            screenScale = scale,
-                            curvature = curve
-                        )
+                        projectionId = projId,
+                        stereoId = stereoId,
+                        screenDistance = distance,
+                        screenScale = scale,
+                        curvature = curve,
+                        screenTiltDeg = tilt,
+                        saturation = saturation,
+                        colorTemp = colorTemp,
+                        subtitleSizeSp = subSize,
+                        subtitleBottomMargin = subMargin
                     )
                 }) {
                     Text("VR 설정 저장")

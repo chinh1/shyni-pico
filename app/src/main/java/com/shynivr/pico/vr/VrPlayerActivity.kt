@@ -77,6 +77,7 @@ class VrPlayerActivity : ComponentActivity(), NativeXrBridge.Listener {
     private var lastHoverV = 0f
     private var lastHovered = false
     private var lastPanelDrawMs = 0L
+    private var lastSeekDragMs = 0L
     private var lastPanelState: VrControlPanelRenderer.PanelState? = null
     private var resumeOnXrActive = false
     private var fallbackTriggered = false
@@ -173,7 +174,7 @@ class VrPlayerActivity : ComponentActivity(), NativeXrBridge.Listener {
         }
     }
 
-    override fun onPanelPointer(u: Float, v: Float, hovered: Boolean, clicked: Boolean) {
+    override fun onPanelPointer(u: Float, v: Float, hovered: Boolean, clicked: Boolean, pressed: Boolean) {
         val moved = hovered != lastHovered ||
             (hovered && (kotlin.math.abs(u - lastHoverU) > 0.006f || kotlin.math.abs(v - lastHoverV) > 0.006f))
         lastHoverU = u
@@ -188,6 +189,21 @@ class VrPlayerActivity : ComponentActivity(), NativeXrBridge.Listener {
                 mainHandler.post { renderAndUploadPanel(force = true) }
             }
         }
+        // Trigger held down and moving over the seek bar = drag-to-scrub.
+        if (pressed && hovered) {
+            val now = System.currentTimeMillis()
+            if (now - lastSeekDragMs > 90L) {
+                lastSeekDragMs = now
+                mainHandler.post { dragSeekTo(u, v) }
+            }
+        }
+    }
+
+    private fun dragSeekTo(u: Float, v: Float) {
+        val frac = panelRenderer.seekFraction(u, v) ?: return
+        val dur = exoPlayer?.duration?.takeIf { it > 0L } ?: return
+        exoPlayer?.seekTo((dur * frac).toLong())
+        renderAndUploadPanel(force = true)
     }
 
     override fun onControllerAction(action: Int) {
@@ -417,6 +433,8 @@ class VrPlayerActivity : ComponentActivity(), NativeXrBridge.Listener {
             distance = vrPrefs.screenDistance,
             heightOffset = vrPrefs.screenHeightOffset,
             curvature = vrPrefs.curvature,
+            passthrough = vrPrefs.passthrough,
+            lockToHead = vrPrefs.lockToHead,
             pointerU = lastHoverU,
             pointerV = lastHoverV,
             pointerHover = lastHovered
@@ -463,6 +481,16 @@ class VrPlayerActivity : ComponentActivity(), NativeXrBridge.Listener {
                 vrPrefs = vrPrefs.copy(sharpness = sharpPresets[(idx + 1) % sharpPresets.size])
                 PrefsStore.saveVrPrefs(vrPrefs)
                 bridge.setSharpness(vrPrefs.sharpness)
+            }
+            VrControlPanelRenderer.UiEvent.TogglePassthrough -> {
+                vrPrefs = vrPrefs.copy(passthrough = !vrPrefs.passthrough)
+                PrefsStore.saveVrPrefs(vrPrefs)
+                pushConfigToNative()
+            }
+            VrControlPanelRenderer.UiEvent.ToggleLockToHead -> {
+                vrPrefs = vrPrefs.copy(lockToHead = !vrPrefs.lockToHead)
+                PrefsStore.saveVrPrefs(vrPrefs)
+                pushConfigToNative()
             }
             VrControlPanelRenderer.UiEvent.Recenter -> bridge.recenter()
             VrControlPanelRenderer.UiEvent.HidePanel -> {
@@ -528,7 +556,13 @@ class VrPlayerActivity : ComponentActivity(), NativeXrBridge.Listener {
             heightOffset = vrPrefs.screenHeightOffset,
             curvature = vrPrefs.curvature,
             cinemaDim = vrPrefs.cinemaDimLevel,
-            panelVisible = panelVisible
+            panelVisible = panelVisible,
+            passthrough = vrPrefs.passthrough,
+            lockToHead = vrPrefs.lockToHead,
+            subtitleMargin = vrPrefs.subtitleBottomMargin,
+            tiltDeg = vrPrefs.screenTiltDeg,
+            saturation = vrPrefs.saturation,
+            colorTemp = vrPrefs.colorTemp
         )
     }
 
