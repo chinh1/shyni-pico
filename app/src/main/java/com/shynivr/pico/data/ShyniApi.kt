@@ -49,7 +49,7 @@ object ShyniApi {
         val sb = StringBuilder()
         sb.appendLine("Server: ${PrefsStore.serverUrl}")
         sb.appendLine("Token len: ${getCurrentToken().length}")
-        fun probe(label: String, path: String) {
+        fun probe(label: String, path: String, limit: Int = 320) {
             runCatching {
                 val base = PrefsStore.serverUrl
                 val tok = getCurrentToken()
@@ -57,13 +57,13 @@ object ShyniApi {
                 okHttp.newCall(req).execute().use { resp ->
                     val body = resp.body?.string().orEmpty().replace("\n", " ")
                     sb.appendLine("[$label] $path -> HTTP ${resp.code} (${body.length}B)")
-                    sb.appendLine("  ${body.take(320)}")
+                    sb.appendLine("  ${body.take(limit)}")
                 }
             }.onFailure { e ->
                 sb.appendLine("[$label] $path -> ERR: ${e.javaClass.simpleName}: ${e.message}")
             }
         }
-        probe("FED", "/libraries/federated")
+        probe("FED", "/libraries/federated", limit = 2400)
         probe("LIB", "/libraries")
         probe("HOME", "/home/sections")
         val libs = runCatching { getLibraries(forceRefresh = true) }.getOrDefault(emptyList())
