@@ -63,8 +63,14 @@ data class LibraryInfo(
     val itemCount: Int = 0,
     val remoteServerId: Int? = null,
     val remoteServerName: String? = null,
-    val baseUrl: String? = null
+    val baseUrl: String? = null,
+    val reachable: Boolean = true,
+    val federatedId: String? = null
 ) {
+    /** Grouping key for the server this library belongs to. */
+    val serverKey: String get() = remoteServerId?.let { "r$it" } ?: "local"
+    val serverLabel: String get() = remoteServerName?.takeIf { it.isNotBlank() } ?: "내 서버"
+
     val ref: LibRef get() = LibRef(lib = id, remoteServerId = remoteServerId, baseUrl = baseUrl)
     val isVideoLibrary: Boolean
         get() = type.lowercase() !in setOf(

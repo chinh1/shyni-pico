@@ -192,15 +192,16 @@ public:
     XrAction hapticAction = XR_NULL_HANDLE;
     XrAction playPauseAction = XR_NULL_HANDLE;
     XrAction menuAction = XR_NULL_HANDLE;
+    XrAction backAction = XR_NULL_HANDLE;
     XrAction gripAction = XR_NULL_HANDLE;
     XrPath handPaths[2] = {XR_NULL_PATH, XR_NULL_PATH};
     XrSpace handSpaces[2] = {XR_NULL_HANDLE, XR_NULL_HANDLE};
-    float profileLogTimer = 0.0f;
     uint64_t lastLoggedProfile[2] = {0, 0};
 
     bool prevTrigger[2] = {false, false};
     bool prevPlayBtn = false;
     bool prevMenuBtn = false;
+    bool prevBackBtn = false;
     bool prevGripBtn = false;
     float seekCooldown = 0.0f;
     float recenterYaw = 0.0f;
@@ -578,6 +579,7 @@ private:
         hapticAction = makeAction("haptic", "Haptic", XR_ACTION_TYPE_VIBRATION_OUTPUT, true);
         playPauseAction = makeAction("play_pause", "Play Pause", XR_ACTION_TYPE_BOOLEAN_INPUT, false);
         menuAction = makeAction("toggle_menu", "Toggle Menu", XR_ACTION_TYPE_BOOLEAN_INPUT, false);
+        backAction = makeAction("back", "Back", XR_ACTION_TYPE_BOOLEAN_INPUT, false);
         gripAction = makeAction("recenter", "Recenter", XR_ACTION_TYPE_BOOLEAN_INPUT, false);
 
         // Bindings shared by the two-hand controller profiles with face buttons + squeeze:
@@ -599,8 +601,9 @@ private:
             {hapticAction, strToPath("/user/hand/right/output/haptic")},
             {playPauseAction, strToPath("/user/hand/right/input/a/click")},
             {playPauseAction, strToPath("/user/hand/left/input/x/click")},
-            {menuAction, strToPath("/user/hand/right/input/b/click")},
+            // Left Y = panel toggle, Right B = back/exit the VR player (closes everything).
             {menuAction, strToPath("/user/hand/left/input/y/click")},
+            {backAction, strToPath("/user/hand/right/input/b/click")},
             {gripAction, strToPath("/user/hand/right/input/squeeze/click")},
             {gripAction, strToPath("/user/hand/left/input/squeeze/click")},
             {gripAction, strToPath("/user/hand/right/input/thumbstick/click")},
@@ -966,6 +969,13 @@ private:
                     }
                     prevMenuBtn = menuBtn;
 
+                    bool backBtn = readBool(backAction);
+                    if (backBtn && !prevBackBtn) {
+                        env->CallVoidMethod(bridgeObj, midControllerAction, 10);
+                        pulseHaptic(1, 0.5f);
+                    }
+                    prevBackBtn = backBtn;
+
                     bool gripBtn = readBool(gripAction);
                     if (gripBtn && !prevGripBtn) {
                         recenterRequested.store(true);
@@ -1085,7 +1095,7 @@ private:
                         // Transparent background: alpha 0 shows passthrough behind our layers.
                         glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
                     } else {
-                        float bg = 0.04f * (1.0f - localCfg.cinemaDim);
+                        float bg = 0.012f * (1.0f - localCfg.cinemaDim);
                         glClearColor(bg, bg, bg * 1.3f, 1.0f);
                     }
                     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);

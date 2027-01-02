@@ -73,6 +73,8 @@ class VrPlayerActivity : ComponentActivity(), NativeXrBridge.Listener {
     private var projection: VrProjection = VrProjection.CURVED
     private var stereo: VrStereoMode = VrStereoMode.MONO
     private var panelVisible: Boolean = true
+    private var panelPage: Int = 0
+    private var exiting = false
     private var lastHoverU = 0f
     private var lastHoverV = 0f
     private var lastHovered = false
@@ -222,8 +224,21 @@ class VrPlayerActivity : ComponentActivity(), NativeXrBridge.Listener {
                 NativeXrBridge.ACTION_VOL_DOWN -> adjustVolume(-1)
                 NativeXrBridge.ACTION_SCALE_UP -> adjustScale(0.15f)
                 NativeXrBridge.ACTION_SCALE_DOWN -> adjustScale(-0.15f)
+                NativeXrBridge.ACTION_BACK -> exitVrPlayer()
             }
         }
+    }
+
+    /**
+     * B button / back: closes the VR player completely and returns to the previous
+     * screen (the 2D panel activity), releasing playback and stopping the XR session.
+     */
+    private fun exitVrPlayer() {
+        if (exiting) return
+        exiting = true
+        runCatching { exoPlayer?.pause() }
+        runCatching { bridge.stop() }
+        finish()
     }
 
     override fun onXrInitFailed(reason: String) {
@@ -426,7 +441,6 @@ class VrPlayerActivity : ComponentActivity(), NativeXrBridge.Listener {
             subtitleLabel = subtitleTrackLabel,
             speed = speeds[currentSpeedIndex],
             cinemaDim = vrPrefs.cinemaDimLevel,
-            sharpness = vrPrefs.sharpness,
             projection = projection,
             stereo = stereo,
             scale = vrPrefs.screenScale,
@@ -435,6 +449,7 @@ class VrPlayerActivity : ComponentActivity(), NativeXrBridge.Listener {
             curvature = vrPrefs.curvature,
             passthrough = vrPrefs.passthrough,
             lockToHead = vrPrefs.lockToHead,
+            page = panelPage,
             pointerU = lastHoverU,
             pointerV = lastHoverV,
             pointerHover = lastHovered
@@ -476,12 +491,6 @@ class VrPlayerActivity : ComponentActivity(), NativeXrBridge.Listener {
                 PrefsStore.saveVrPrefs(vrPrefs)
                 pushConfigToNative()
             }
-            VrControlPanelRenderer.UiEvent.CycleSharpness -> {
-                val idx = sharpPresets.indexOfFirst { kotlin.math.abs(it - vrPrefs.sharpness) < 0.08f }
-                vrPrefs = vrPrefs.copy(sharpness = sharpPresets[(idx + 1) % sharpPresets.size])
-                PrefsStore.saveVrPrefs(vrPrefs)
-                bridge.setSharpness(vrPrefs.sharpness)
-            }
             VrControlPanelRenderer.UiEvent.TogglePassthrough -> {
                 vrPrefs = vrPrefs.copy(passthrough = !vrPrefs.passthrough)
                 PrefsStore.saveVrPrefs(vrPrefs)
@@ -500,6 +509,9 @@ class VrPlayerActivity : ComponentActivity(), NativeXrBridge.Listener {
             VrControlPanelRenderer.UiEvent.ExitTo2D -> {
                 fallbackTo2D(null)
                 return
+            }
+            is VrControlPanelRenderer.UiEvent.SwitchPage -> {
+                panelPage = event.page
             }
             is VrControlPanelRenderer.UiEvent.SetProjection -> {
                 projection = event.mode

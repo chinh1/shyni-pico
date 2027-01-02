@@ -207,19 +207,48 @@ object ShyniApi {
         }
         val libs = mutableListOf<LibraryInfo>()
 
-        // 1. Prefer /libraries/federated (returns { "servers": [ { "libraries": [...] } ], "refreshing": bool })
-        val fedRaw = runCatching { call("/libraries/federated") }.getOrNull()
+        // 1. Prefer /libraries/federated
+        //    Response: { "servers": [ { "name": ..., "remote": bool, "server_id": N,
+        //    "base_url": ..., "reachable": bool, "libraries": [...] } ], "refreshing": bool }
+        //    While "refreshing" is true the remote servers' (peer/federated) libraries are still
+        //    being fetched, so the first response only contains local libraries. The official
+        //    Shyniamp client polls until refreshing becomes false; do the same here so connected
+        //    servers (e.g. a second "AV" server) actually show up instead of being cached as missing.
+        var fedRaw = runCatching { call("/libraries/federated") }.getOrNull()
+        var parseAttempts = 0
+        var root: JSONObject? = null
+        while (!fedRaw.isNullOrBlank() && parseAttempts < 6) {
+            root = runCatching { JSONObject(fedRaw!!) }.getOrNull() ?: break
+            if (!root.optBoolean("refreshing", false)) break
+            parseAttempts++
+            recordDiag("FED refreshing=true (attempt $parseAttempts) - waiting for remote servers")
+            Thread.sleep(1200L)
+            val next = runCatching { call("/libraries/federated") }.getOrNull()
+            if (next.isNullOrBlank()) break
+            fedRaw = next
+        }
         if (!fedRaw.isNullOrBlank()) {
-            val root = runCatching { JSONObject(fedRaw) }.getOrNull()
+            root = root ?: runCatching { JSONObject(fedRaw) }.getOrNull()
             val servers = root?.optJSONArray("servers")
             if (servers != null) {
+                var serverCount = 0
                 for (si in 0 until servers.length()) {
                     val srv = servers.optJSONObject(si) ?: continue
-                    val isRemote = srv.optBoolean("remote", false)
+                    serverCount++
+                    val isRemote = srv.optBoolean("remote", false) ||
+                        (srv.optInt("server_id", -1) > 0 && !srv.has("remote"))
                     val rsid = if (isRemote) srv.optInt("server_id", -1).takeIf { it > 0 } else null
-                    val sName = firstString(srv, "server_name", "name")
-                    val baseUrl = firstString(srv, "base_url", "server_url")?.trimEnd('/')
-                    val sLibs = srv.optJSONArray("libraries") ?: continue
+                    val sName = firstString(srv, "server_name", "name", "title")
+                    val baseUrl = firstString(srv, "base_url", "server_url", "peer_base_url")?.trimEnd('/')
+                    val reachable = srv.optBoolean("reachable", true)
+                    val sLibs = srv.optJSONArray("libraries")
+                        ?: srv.optJSONArray("sections")
+                        ?: srv.optJSONArray("views")
+                    if (sLibs == null) {
+                        recordDiag("FED server '${sName ?: si}' (remote=$isRemote, id=$rsid, reachable=$reachable) has no libraries array")
+                        continue
+                    }
+                    recordDiag("FED server '${sName ?: si}' (remote=$isRemote, id=$rsid, reachable=$reachable): ${sLibs.length()} libraries")
                     for (li in 0 until sLibs.length()) {
                         val o = sLibs.optJSONObject(li) ?: continue
                         val id = o.optInt("id", o.optInt("library_id", -1))
@@ -233,11 +262,14 @@ object ShyniApi {
                             type = type,
                             itemCount = count,
                             remoteServerId = rsid,
-                            remoteServerName = if (isRemote) sName else null,
-                            baseUrl = if (isRemote) baseUrl else null
+                            remoteServerName = if (isRemote) (sName ?: "원격 서버") else null,
+                            baseUrl = if (isRemote) baseUrl else null,
+                            reachable = reachable,
+                            federatedId = firstString(o, "federated_id")
                         )
                     }
                 }
+                recordDiag("FED parsed servers=$serverCount, libraries=${libs.size}")
             }
         }
 
@@ -256,7 +288,9 @@ object ShyniApi {
             }
         }
 
-        val videoLibs = libs.filter { it.isVideoLibrary }
+        val videoLibs = libs
+            .filter { it.isVideoLibrary }
+            .distinctBy { "${it.remoteServerId ?: 0}:${it.id}" }
         if (videoLibs.isNotEmpty()) {
             librariesCache = now to videoLibs
         }

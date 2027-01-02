@@ -151,10 +151,10 @@ void main() {
     float pool = exp(-dot(screenPoolPos, screenPoolPos) * 0.42);
     // Subtle concentric theater aisle rings
     float ring = smoothstep(0.96, 1.0, abs(cos(r * 1.4))) * 0.035;
-    float brightness = (1.0 - 0.82 * uDim);
-    vec3 base = vec3(0.035, 0.045, 0.075) * ambient;
-    vec3 bounce = vec3(0.11, 0.21, 0.36) * pool * 0.55;
-    vec3 rim = vec3(0.18, 0.35, 0.55) * ring * ambient;
+    float brightness = (1.0 - 0.88 * uDim);
+    vec3 base = vec3(0.008, 0.010, 0.016) * ambient;
+    vec3 bounce = vec3(0.030, 0.052, 0.085) * pool * 0.35;
+    vec3 rim = vec3(0.045, 0.080, 0.125) * ring * ambient * 0.5;
     fragColor = vec4((base + bounce + rim) * brightness, 1.0);
 }
 )";
@@ -178,10 +178,12 @@ out vec4 fragColor;
 void main() {
     float horizon = 1.0 - clamp(abs(vDir.y) * 1.8, 0.0, 1.0);
     float forwardGlow = pow(max(0.0, -vDir.z), 4.0) * horizon;
-    float brightness = 1.0 - 0.88 * uDim;
-    vec3 top = vec3(0.012, 0.016, 0.032);
-    vec3 hor = vec3(0.045, 0.068, 0.125);
-    vec3 col = mix(top, hor, pow(horizon, 2.2)) + vec3(0.08, 0.16, 0.30) * forwardGlow * 0.6;
+    float brightness = 1.0 - 0.92 * uDim;
+    // Near-black theater void: very subtle horizon so the screen floats in darkness
+    // without a visible bright blue dome.
+    vec3 top = vec3(0.0015, 0.002, 0.004);
+    vec3 hor = vec3(0.005, 0.007, 0.012);
+    vec3 col = mix(top, hor, pow(horizon, 2.2)) + vec3(0.012, 0.022, 0.040) * forwardGlow * 0.4;
     fragColor = vec4(col * brightness, 1.0);
 }
 )";

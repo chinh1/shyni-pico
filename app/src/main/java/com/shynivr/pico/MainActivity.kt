@@ -443,56 +443,118 @@ private fun LibrariesScreen(
     onSelectLib: (com.shynivr.pico.data.LibraryInfo) -> Unit,
     onOpenItem: (MediaItem) -> Unit
 ) {
-    Column(modifier = Modifier.fillMaxSize().padding(horizontal = 24.dp, vertical = 16.dp)) {
-        LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            items(state.libraries, key = { "${it.remoteServerId ?: 0}_${it.id}" }) { lib ->
-                val selected = state.selectedLibrary?.id == lib.id && state.selectedLibrary?.remoteServerId == lib.remoteServerId
-                FilterChip(
-                    selected = selected,
-                    onClick = { onSelectLib(lib) },
-                    label = {
-                        Text(
-                            text = if (lib.remoteServerName != null) "${lib.name} · ${lib.remoteServerName}" else lib.name,
-                            fontSize = 14.sp
-                        )
+    val groups = state.libraries.groupBy { it.serverKey }
+    Row(modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 12.dp)) {
+        // Left sidebar: every connected server, all of its libraries grouped under it
+        Column(
+            modifier = Modifier
+                .width(310.dp)
+                .fillMaxHeight()
+                .clip(RoundedCornerShape(18.dp))
+                .background(CinemaColors.Surface)
+                .padding(horizontal = 10.dp, vertical = 12.dp)
+        ) {
+            Text(
+                text = "서버 · 라이브러리",
+                color = CinemaColors.TextPrimary,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+            )
+            Spacer(Modifier.height(6.dp))
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                groups.forEach { (serverKey, libs) ->
+                    val serverLabel = libs.firstOrNull()?.serverLabel ?: "내 서버"
+                    val offline = libs.any { !it.reachable }
+                    item(key = "hdr_$serverKey") {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(start = 8.dp, top = 12.dp, bottom = 4.dp, end = 8.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(9.dp)
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .background(if (offline) Color(0xFFB4544A) else Color(0xFFF5A623))
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = if (offline) "$serverLabel (오프라인)" else serverLabel,
+                                color = Color(0xFFF5A623),
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
-                )
-            }
-        }
-        Spacer(Modifier.height(16.dp))
-        if (state.libraries.isEmpty()) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(24.dp)) {
-                    Text(
-                        text = if (state.loggedIn) "표시할 영상 라이브러리가 없습니다." else "설정 탭에서 서버에 먼저 로그인해 주세요.",
-                        color = CinemaColors.TextSecondary,
-                        fontSize = 16.sp
-                    )
-                    Spacer(Modifier.height(12.dp))
-                    if (state.loggedIn) {
-                        Button(onClick = { onSelectLib(com.shynivr.pico.data.LibraryInfo(id = -999, name = "__DIAG__", type = "diag")) }) {
-                            Text("응답 진단 보기")
+                    items(libs, key = { "lib_${it.remoteServerId ?: 0}_${it.id}" }) { lib ->
+                        val selected = state.selectedLibrary?.id == lib.id &&
+                            state.selectedLibrary?.remoteServerId == lib.remoteServerId
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(
+                                    if (selected) Color(0xFF23384F) else Color.Transparent
+                                )
+                                .clickable { onSelectLib(lib) }
+                                .padding(horizontal = 12.dp, vertical = 12.dp)
+                        ) {
+                            Text(
+                                text = lib.name,
+                                color = if (selected) CinemaColors.TextPrimary else CinemaColors.TextSecondary,
+                                fontSize = 15.sp,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
                         }
                     }
                 }
             }
-        } else if (state.libraryItems.isEmpty() && !state.loading) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text(
-                    text = "'${state.selectedLibrary?.name.orEmpty()}' 라이브러리에 영상 항목이 없습니다.",
-                    color = CinemaColors.TextSecondary,
-                    fontSize = 15.sp
-                )
-            }
-        } else {
-            LazyVerticalGrid(
-                columns = GridCells.Adaptive(minSize = 156.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp),
-                horizontalArrangement = Arrangement.spacedBy(14.dp),
-                modifier = Modifier.fillMaxSize()
-            ) {
-                items(state.libraryItems, key = { "${it.libraryId}_${it.kind}_${it.id}" }) { item ->
-                    MediaPosterCard(item = item, onClick = { onOpenItem(item) }, fillWidth = true)
+        }
+        Spacer(Modifier.width(14.dp))
+        Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
+            if (state.libraries.isEmpty()) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(24.dp)) {
+                        Text(
+                            text = if (state.loggedIn) "표시할 영상 라이브러리가 없습니다.\n연결된 원격 서버는 새로고침 후 표시됩니다." else "설정 탭에서 서버에 먼저 로그인해 주세요.",
+                            color = CinemaColors.TextSecondary,
+                            fontSize = 16.sp
+                        )
+                        Spacer(Modifier.height(12.dp))
+                        if (state.loggedIn) {
+                            Button(onClick = { onSelectLib(com.shynivr.pico.data.LibraryInfo(id = -999, name = "__DIAG__", type = "diag")) }) {
+                                Text("응답 진단 보기")
+                            }
+                        }
+                    }
+                }
+            } else if (state.libraryItems.isEmpty() && !state.loading) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text(
+                        text = "'${state.selectedLibrary?.name.orEmpty()}' 라이브러리에 영상 항목이 없습니다.",
+                        color = CinemaColors.TextSecondary,
+                        fontSize = 15.sp
+                    )
+                }
+            } else {
+                LazyVerticalGrid(
+                    columns = GridCells.Adaptive(minSize = 156.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    modifier = Modifier.fillMaxSize()
+                ) {
+                    items(state.libraryItems, key = { "${it.libraryId}_${it.kind}_${it.id}" }) { item ->
+                        MediaPosterCard(item = item, onClick = { onOpenItem(item) }, fillWidth = true)
+                    }
                 }
             }
         }

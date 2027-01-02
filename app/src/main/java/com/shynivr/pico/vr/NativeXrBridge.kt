@@ -104,6 +104,7 @@ class NativeXrBridge(
         const val ACTION_VOL_DOWN = 7
         const val ACTION_SCALE_UP = 8
         const val ACTION_SCALE_DOWN = 9
+        const val ACTION_BACK = 10
 
         val loaded: Boolean = runCatching {
             System.loadLibrary("openxr_loader")
