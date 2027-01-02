@@ -184,12 +184,19 @@ public:
     XrActionSet actionSet = XR_NULL_HANDLE;
     XrAction aimAction = XR_NULL_HANDLE;
     XrAction triggerClickAction = XR_NULL_HANDLE;
-    XrAction thumbstickAction = XR_NULL_HANDLE;
+    // Two FLOAT actions instead of one VECTOR2F "/input/thumbstick" action: the PICO Ultra
+    // profile only declares /input/thumbstick/x and /input/thumbstick/y, and one invalid
+    // suggested binding makes the runtime drop the whole interaction profile.
+    XrAction thumbXAction = XR_NULL_HANDLE;
+    XrAction thumbYAction = XR_NULL_HANDLE;
+    XrAction hapticAction = XR_NULL_HANDLE;
     XrAction playPauseAction = XR_NULL_HANDLE;
     XrAction menuAction = XR_NULL_HANDLE;
     XrAction gripAction = XR_NULL_HANDLE;
     XrPath handPaths[2] = {XR_NULL_PATH, XR_NULL_PATH};
     XrSpace handSpaces[2] = {XR_NULL_HANDLE, XR_NULL_HANDLE};
+    float profileLogTimer = 0.0f;
+    uint64_t lastLoggedProfile[2] = {0, 0};
 
     bool prevTrigger[2] = {false, false};
     bool prevPlayBtn = false;
@@ -329,9 +336,12 @@ private:
         xrEnumerateInstanceExtensionProperties(nullptr, extCount, &extCount, exts.data());
 
         bool hasGles = false, hasAndroidCreate = false;
+        bool hasBdController = false, hasBdUltraController = false;
         for (const auto& e : exts) {
             if (strcmp(e.extensionName, XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME) == 0) hasGles = true;
             if (strcmp(e.extensionName, XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME) == 0) hasAndroidCreate = true;
+            if (strcmp(e.extensionName, XR_BD_CONTROLLER_INTERACTION_EXTENSION_NAME) == 0) hasBdController = true;
+            if (strcmp(e.extensionName, "XR_BD_ultra_controller_interaction") == 0) hasBdUltraController = true;
         }
         if (!hasGles) {
             notifyFailed(env, "OpenXR OpenGL ES 확장을 지원하지 않는 런타임입니다.");
@@ -340,6 +350,14 @@ private:
 
         std::vector<const char*> enabledExts = {XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME};
         if (hasAndroidCreate) enabledExts.push_back(XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME);
+        // PICO controller interaction profiles (pico4 / pico neo3 / pico ultra) are only
+        // recognized by the runtime when their vendor extension is enabled on the instance.
+        // Without this, only khr/simple_controller binds (aim + trigger), so the thumbstick,
+        // A/B/X/Y and squeeze buttons silently do nothing.
+        if (hasBdController) enabledExts.push_back(XR_BD_CONTROLLER_INTERACTION_EXTENSION_NAME);
+        if (hasBdUltraController) enabledExts.push_back("XR_BD_ultra_controller_interaction");
+        LOGI("XR extensions: bdController=%s bdUltraController=%s",
+             hasBdController ? "yes" : "no", hasBdUltraController ? "yes" : "no");
 
         XrInstanceCreateInfoAndroidKHR androidCreateInfo{};
         androidCreateInfo.type = XR_TYPE_INSTANCE_CREATE_INFO_ANDROID_KHR;
@@ -505,7 +523,22 @@ private:
         XrResult r = xrSuggestInteractionProfileBindings(xrInstance, &sug);
         if (XR_FAILED(r)) {
             LOGW("Interaction profile skipped: %s (res=%d)", profilePath, r);
+        } else {
+            LOGI("Interaction profile suggested: %s (%zu bindings)", profilePath, bindings.size());
         }
+    }
+
+    void pulseHaptic(int hand, float amplitude) {
+        if (hapticAction == XR_NULL_HANDLE || sessionState != XR_SESSION_STATE_FOCUSED) return;
+        if (hand < 0 || hand > 1) return;
+        XrHapticActionInfo hai{XR_TYPE_HAPTIC_ACTION_INFO};
+        hai.action = hapticAction;
+        hai.subactionPath = handPaths[hand];
+        XrHapticVibration vib{XR_TYPE_HAPTIC_VIBRATION};
+        vib.duration = XR_MIN_HAPTIC_DURATION;
+        vib.frequency = XR_FREQUENCY_UNSPECIFIED;
+        vib.amplitude = amplitude;
+        xrApplyHapticFeedback(xrSession, &hai, reinterpret_cast<const XrHapticBaseHeader*>(&vib));
     }
 
     void initActions() {
@@ -514,7 +547,11 @@ private:
         strcpy(asci.actionSetName, "shynivr_controls");
         strcpy(asci.localizedActionSetName, "Shyni VR Controls");
         asci.priority = 0;
-        if (XR_FAILED(xrCreateActionSet(xrInstance, &asci, &actionSet))) return;
+        if (XR_FAILED(xrCreateActionSet(xrInstance, &asci, &actionSet))) {
+            LOGW("xrCreateActionSet failed");
+            actionSet = XR_NULL_HANDLE;
+            return;
+        }
 
         handPaths[0] = strToPath("/user/hand/left");
         handPaths[1] = strToPath("/user/hand/right");
@@ -536,43 +573,76 @@ private:
 
         aimAction = makeAction("aim_pose", "Aim Pose", XR_ACTION_TYPE_POSE_INPUT, true);
         triggerClickAction = makeAction("trigger_click", "Trigger Click", XR_ACTION_TYPE_BOOLEAN_INPUT, true);
-        thumbstickAction = makeAction("thumbstick", "Thumbstick", XR_ACTION_TYPE_VECTOR2F_INPUT, true);
+        thumbXAction = makeAction("thumb_x", "Thumbstick X", XR_ACTION_TYPE_FLOAT_INPUT, true);
+        thumbYAction = makeAction("thumb_y", "Thumbstick Y", XR_ACTION_TYPE_FLOAT_INPUT, true);
+        hapticAction = makeAction("haptic", "Haptic", XR_ACTION_TYPE_VIBRATION_OUTPUT, true);
         playPauseAction = makeAction("play_pause", "Play Pause", XR_ACTION_TYPE_BOOLEAN_INPUT, false);
         menuAction = makeAction("toggle_menu", "Toggle Menu", XR_ACTION_TYPE_BOOLEAN_INPUT, false);
         gripAction = makeAction("recenter", "Recenter", XR_ACTION_TYPE_BOOLEAN_INPUT, false);
 
-        // PICO 4 / PICO 4 Ultra controller bindings
-        std::vector<XrActionSuggestedBinding> picoBindings = {
+        // Bindings shared by the two-hand controller profiles with face buttons + squeeze:
+        // PICO 4, PICO Neo3, PICO Ultra (bd) and Oculus Touch.
+        // IMPORTANT: xrSuggestInteractionProfileBindings rejects the WHOLE profile when a
+        // single path is not part of it, so only paths that exist in every listed profile
+        // are used here. Thumbstick is bound per axis (/x, /y as FLOAT) because the PICO
+        // Ultra profile does not declare the combined "/input/thumbstick" path.
+        std::vector<XrActionSuggestedBinding> full = {
             {aimAction, strToPath("/user/hand/left/input/aim/pose")},
             {aimAction, strToPath("/user/hand/right/input/aim/pose")},
             {triggerClickAction, strToPath("/user/hand/left/input/trigger/click")},
             {triggerClickAction, strToPath("/user/hand/right/input/trigger/click")},
-            {thumbstickAction, strToPath("/user/hand/left/input/thumbstick")},
-            {thumbstickAction, strToPath("/user/hand/right/input/thumbstick")},
+            {thumbXAction, strToPath("/user/hand/left/input/thumbstick/x")},
+            {thumbXAction, strToPath("/user/hand/right/input/thumbstick/x")},
+            {thumbYAction, strToPath("/user/hand/left/input/thumbstick/y")},
+            {thumbYAction, strToPath("/user/hand/right/input/thumbstick/y")},
+            {hapticAction, strToPath("/user/hand/left/output/haptic")},
+            {hapticAction, strToPath("/user/hand/right/output/haptic")},
             {playPauseAction, strToPath("/user/hand/right/input/a/click")},
             {playPauseAction, strToPath("/user/hand/left/input/x/click")},
             {menuAction, strToPath("/user/hand/right/input/b/click")},
             {menuAction, strToPath("/user/hand/left/input/y/click")},
             {gripAction, strToPath("/user/hand/right/input/squeeze/click")},
             {gripAction, strToPath("/user/hand/left/input/squeeze/click")},
+            {gripAction, strToPath("/user/hand/right/input/thumbstick/click")},
         };
-        trySuggestProfile("/interaction_profiles/bytedance/pico4_controller", picoBindings);
-        trySuggestProfile("/interaction_profiles/oculus/touch_controller", picoBindings);
+        const char* fullProfiles[] = {
+            "/interaction_profiles/bytedance/pico_ultra_controller_bd",
+            "/interaction_profiles/bytedance/pico_ultra_controller",
+            "/interaction_profiles/bytedance/pico4_controller",
+            "/interaction_profiles/bytedance/pico4_controller_bd",
+            "/interaction_profiles/bytedance/pico_neo3_controller",
+            "/interaction_profiles/bytedance/pico_neo3_controller_bd",
+            "/interaction_profiles/oculus/touch_controller",
+        };
+        for (const char* profile : fullProfiles) trySuggestProfile(profile, full);
 
-        // Simple fallback profile
-        std::vector<XrActionSuggestedBinding> simpleBindings = {
+        // PICO G3: single controller without face buttons or squeeze.
+        std::vector<XrActionSuggestedBinding> g3 = {
+            {aimAction, strToPath("/user/hand/left/input/aim/pose")},
+            {aimAction, strToPath("/user/hand/right/input/aim/pose")},
+            {triggerClickAction, strToPath("/user/hand/left/input/trigger/click")},
+            {triggerClickAction, strToPath("/user/hand/right/input/trigger/click")},
+            {thumbXAction, strToPath("/user/hand/left/input/thumbstick/x")},
+            {thumbYAction, strToPath("/user/hand/left/input/thumbstick/y")},
+        };
+        trySuggestProfile("/interaction_profiles/bytedance/pico_g3_controller", g3);
+        trySuggestProfile("/interaction_profiles/bytedance/pico_g3_controller_bd", g3);
+
+        // Khronos simple controller fallback (aim + select/trigger only).
+        std::vector<XrActionSuggestedBinding> simple = {
             {aimAction, strToPath("/user/hand/left/input/aim/pose")},
             {aimAction, strToPath("/user/hand/right/input/aim/pose")},
             {triggerClickAction, strToPath("/user/hand/left/input/select/click")},
             {triggerClickAction, strToPath("/user/hand/right/input/select/click")},
         };
-        trySuggestProfile("/interaction_profiles/khr/simple_controller", simpleBindings);
+        trySuggestProfile("/interaction_profiles/khr/simple_controller", simple);
 
         XrSessionActionSetsAttachInfo attach{};
         attach.type = XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO;
         attach.countActionSets = 1;
         attach.actionSets = &actionSet;
-        xrAttachSessionActionSets(xrSession, &attach);
+        XrResult ar = xrAttachSessionActionSets(xrSession, &attach);
+        if (XR_FAILED(ar)) LOGW("xrAttachSessionActionSets failed: %d", ar);
 
         for (int i = 0; i < 2; ++i) {
             XrActionSpaceCreateInfo sp{};
@@ -582,6 +652,24 @@ private:
             sp.poseInActionSpace.orientation = {0, 0, 0, 1};
             sp.poseInActionSpace.position = {0, 0, 0};
             xrCreateActionSpace(xrSession, &sp, &handSpaces[i]);
+        }
+    }
+
+    void logInteractionProfiles() {
+        for (int h = 0; h < 2; ++h) {
+            XrInteractionProfileState ips{XR_TYPE_INTERACTION_PROFILE_STATE};
+            if (XR_FAILED(xrGetCurrentInteractionProfile(xrSession, handPaths[h], &ips))) continue;
+            if (ips.interactionProfile == lastLoggedProfile[h]) continue;
+            lastLoggedProfile[h] = ips.interactionProfile;
+            if (ips.interactionProfile == XR_NULL_PATH) {
+                LOGI("Active interaction profile hand %d: (none / controller asleep)", h);
+            } else {
+                char buf[XR_MAX_PATH_LENGTH] = {0};
+                uint32_t len = 0;
+                if (XR_SUCCEEDED(xrPathToString(xrInstance, ips.interactionProfile, sizeof(buf), &len, buf))) {
+                    LOGI("Active interaction profile hand %d: %s", h, buf);
+                }
+            }
         }
     }
 
@@ -844,6 +932,8 @@ private:
                     syncInfo.activeActionSets = &active;
                     xrSyncActions(xrSession, &syncInfo);
 
+                    logInteractionProfiles();
+
                     auto readBool = [&](XrAction a, XrPath sub = XR_NULL_PATH) {
                         XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO};
                         gi.action = a;
@@ -852,42 +942,55 @@ private:
                         xrGetActionStateBoolean(xrSession, &gi, &st);
                         return st.isActive && st.currentState;
                     };
+                    auto readFloat = [&](XrAction a, XrPath sub, bool& active) {
+                        XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO};
+                        gi.action = a;
+                        gi.subactionPath = sub;
+                        XrActionStateFloat st{XR_TYPE_ACTION_STATE_FLOAT};
+                        XrResult r = xrGetActionStateFloat(xrSession, &gi, &st);
+                        active = XR_SUCCEEDED(r) && st.isActive;
+                        return active ? st.currentState : 0.0f;
+                    };
 
                     bool playBtn = readBool(playPauseAction);
-                    if (playBtn && !prevPlayBtn) env->CallVoidMethod(bridgeObj, midControllerAction, 1);
+                    if (playBtn && !prevPlayBtn) {
+                        env->CallVoidMethod(bridgeObj, midControllerAction, 1);
+                        pulseHaptic(1, 0.35f);
+                    }
                     prevPlayBtn = playBtn;
 
                     bool menuBtn = readBool(menuAction);
-                    if (menuBtn && !prevMenuBtn) env->CallVoidMethod(bridgeObj, midControllerAction, 2);
+                    if (menuBtn && !prevMenuBtn) {
+                        env->CallVoidMethod(bridgeObj, midControllerAction, 2);
+                        pulseHaptic(0, 0.35f);
+                    }
                     prevMenuBtn = menuBtn;
 
                     bool gripBtn = readBool(gripAction);
                     if (gripBtn && !prevGripBtn) {
                         recenterRequested.store(true);
                         env->CallVoidMethod(bridgeObj, midControllerAction, 5);
+                        pulseHaptic(1, 0.5f);
                     }
                     prevGripBtn = gripBtn;
 
                     for (int h = 0; h < 2; ++h) {
-                        // Thumbstick seek
-                        XrActionStateGetInfo tsGi{XR_TYPE_ACTION_STATE_GET_INFO};
-                        tsGi.action = thumbstickAction;
-                        tsGi.subactionPath = handPaths[h];
-                        XrActionStateVector2f ts{XR_TYPE_ACTION_STATE_VECTOR2F};
-                        xrGetActionStateVector2f(xrSession, &tsGi, &ts);
-                        if (ts.isActive && seekCooldown <= 0.0f) {
-                            if (std::fabs(ts.currentState.x) > 0.72f) {
-                                // Hold-to-scrub: repeat every 200 ms while the stick is held.
-                                env->CallVoidMethod(bridgeObj, midControllerAction, ts.currentState.x > 0 ? 4 : 3);
-                                seekCooldown = 0.2f;
-                            } else if (std::fabs(ts.currentState.y) > 0.72f) {
-                                // Left stick Y = Volume, Right stick Y = Screen Size!
-                                int act = (h == 0)
-                                    ? (ts.currentState.y > 0 ? 6 : 7)   // vol + / -
-                                    : (ts.currentState.y > 0 ? 8 : 9);  // scale + / -
-                                env->CallVoidMethod(bridgeObj, midControllerAction, act);
-                                seekCooldown = 0.22f;
-                            }
+                        // Thumbstick is read as two FLOAT actions (x / y) so the PICO 4,
+                        // PICO Ultra and Oculus profiles all accept the suggested bindings.
+                        bool txActive = false, tyActive = false;
+                        float tx = readFloat(thumbXAction, handPaths[h], txActive);
+                        float ty = readFloat(thumbYAction, handPaths[h], tyActive);
+                        if (txActive && seekCooldown <= 0.0f && std::fabs(tx) > 0.65f) {
+                            // Hold-to-seek: repeat every 200 ms while the stick is held.
+                            env->CallVoidMethod(bridgeObj, midControllerAction, tx > 0 ? 4 : 3);
+                            seekCooldown = 0.2f;
+                        } else if (tyActive && seekCooldown <= 0.0f && std::fabs(ty) > 0.65f) {
+                            // Left stick Y = Volume, Right stick Y = Screen size (zoom).
+                            int act = (h == 0)
+                                ? (ty > 0 ? 6 : 7)   // vol + / -
+                                : (ty > 0 ? 8 : 9);  // scale + / -
+                            env->CallVoidMethod(bridgeObj, midControllerAction, act);
+                            seekCooldown = 0.12f;
                         }
 
                         XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
@@ -914,7 +1017,10 @@ private:
                                         bestV = v;
                                         bestHand = h;
                                         anyHover = true;
-                                        if (clicked) anyClick = true;
+                                        if (clicked) {
+                                            anyClick = true;
+                                            pulseHaptic(h, 0.55f);
+                                        }
                                     }
                                 }
                             } else if (clicked) {
