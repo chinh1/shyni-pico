@@ -30,7 +30,8 @@ vec2 mapEyeUv(vec2 uv, int eye, int mode) {
     if (mode == 1 || mode == 3) {
         outUv.x = uv.x * 0.5 + (effEye == 1 ? 0.5 : 0.0);
     } else if (mode == 2 || mode == 4) {
-        outUv.y = uv.y * 0.5 + (effEye == 1 ? 0.5 : 0.0);
+        // Top-bottom (OU): left eye is the top half of the frame (v = 1 is the top).
+        outUv.y = uv.y * 0.5 + (effEye == 0 ? 0.5 : 0.0);
     }
     return outUv;
 }

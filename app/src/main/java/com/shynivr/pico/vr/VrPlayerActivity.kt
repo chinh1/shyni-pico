@@ -30,6 +30,7 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import com.shynivr.pico.MainActivity
+import com.shynivr.pico.data.PlaybackReporter
 import com.shynivr.pico.data.PrefsStore
 import com.shynivr.pico.data.ResolvedPlayback
 import com.shynivr.pico.data.ShyniApi
@@ -76,6 +77,8 @@ class VrPlayerActivity : ComponentActivity(), NativeXrBridge.Listener {
     private var lastHoverV = 0f
     private var lastHovered = false
     private var lastPanelDrawMs = 0L
+    private var lastPanelState: VrControlPanelRenderer.PanelState? = null
+    private var resumeOnXrActive = false
     private var fallbackTriggered = false
 
     private var currentSpeedIndex = 1 // 1.0f
@@ -126,13 +129,15 @@ class VrPlayerActivity : ComponentActivity(), NativeXrBridge.Listener {
         lifecycleScope.launch {
             while (isActive) {
                 delay(10_000L)
-                reportProgress("playing")
+                if (exoPlayer?.isPlaying == true) {
+                    reportProgress("playing")
+                }
             }
         }
     }
 
     override fun onDestroy() {
-        reportProgress("stopped")
+        runCatching { reportProgress("stopped") }
         runCatching { exoPlayer?.release() }
         exoPlayer = null
         runCatching { videoSurface?.release() }
@@ -209,6 +214,24 @@ class VrPlayerActivity : ComponentActivity(), NativeXrBridge.Listener {
         mainHandler.post { fallbackTo2D(reason) }
     }
 
+    override fun onXrSessionActive(active: Boolean) {
+        // The OpenXR session stops when the headset is removed or the system menu takes focus.
+        // Pause playback so audio does not keep playing in the background, then resume on return.
+        mainHandler.post {
+            val p = exoPlayer ?: return@post
+            if (!active) {
+                if (p.isPlaying) {
+                    resumeOnXrActive = true
+                    p.pause()
+                }
+            } else if (resumeOnXrActive) {
+                resumeOnXrActive = false
+                p.play()
+            }
+            renderAndUploadPanel(force = true)
+        }
+    }
+
     // ---- ExoPlayer + FFmpeg Audio Extension ----
 
     @OptIn(UnstableApi::class)
@@ -253,6 +276,9 @@ class VrPlayerActivity : ComponentActivity(), NativeXrBridge.Listener {
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 renderAndUploadPanel(force = true)
+                if (!isPlaying && player.playbackState == Player.STATE_READY) {
+                    reportProgress("paused")
+                }
             }
 
             override fun onPlayerError(error: PlaybackException) {
@@ -400,7 +426,11 @@ class VrPlayerActivity : ComponentActivity(), NativeXrBridge.Listener {
     private fun renderAndUploadPanel(force: Boolean) {
         if (!::bridge.isInitialized) return
         if (!force && !panelVisible) return
-        val bmp = panelRenderer.render(currentPanelState())
+        val state = currentPanelState()
+        // The periodic 500 ms refresh skips redraw/upload when nothing changed.
+        if (!force && state == lastPanelState) return
+        lastPanelState = state
+        val bmp = panelRenderer.render(state)
         bridge.uploadPanelBitmap(bmp)
     }
 
@@ -534,21 +564,7 @@ class VrPlayerActivity : ComponentActivity(), NativeXrBridge.Listener {
     private fun reportProgress(state: String) {
         val pb = playback ?: return
         val p = exoPlayer ?: return
-        if (pb.itemId <= 0 || pb.serverBaseUrl.isBlank()) return
-        val pos = p.currentPosition
         val dur = p.duration.takeIf { it > 0 } ?: pb.durationMs
-        lifecycleScope.launch {
-            ShyniApi.reportProgress(
-                serverBaseUrl = pb.serverBaseUrl,
-                authToken = pb.authToken,
-                deviceId = pb.deviceId,
-                itemId = pb.itemId,
-                libraryId = pb.libraryId,
-                partId = pb.partId,
-                positionMs = pos,
-                durationMs = dur,
-                state = if (p.isPlaying && state == "playing") "playing" else if (state == "stopped") "stopped" else "paused"
-            )
-        }
+        PlaybackReporter.report(pb, p.currentPosition, dur, state)
     }
 }

@@ -44,6 +44,7 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.shynivr.pico.MainActivity
+import com.shynivr.pico.data.PlaybackReporter
 import com.shynivr.pico.data.ResolvedPlayback
 import com.shynivr.pico.data.ShyniApi
 import com.shynivr.pico.ui.panel.ShyniVrTheme
@@ -140,7 +141,9 @@ class Player2DActivity : ComponentActivity() {
         lifecycleScope.launch {
             while (isActive) {
                 delay(10_000L)
-                reportState("playing")
+                if (player.isPlaying) {
+                    reportState("playing")
+                }
             }
         }
 
@@ -290,21 +293,7 @@ class Player2DActivity : ComponentActivity() {
     private fun reportState(state: String) {
         val pb = playback ?: return
         val p = exoPlayer ?: return
-        if (pb.itemId <= 0 || pb.serverBaseUrl.isBlank()) return
-        val pos = p.currentPosition
         val dur = p.duration.takeIf { it > 0 } ?: pb.durationMs
-        lifecycleScope.launch {
-            ShyniApi.reportProgress(
-                serverBaseUrl = pb.serverBaseUrl,
-                authToken = pb.authToken,
-                deviceId = pb.deviceId,
-                itemId = pb.itemId,
-                libraryId = pb.libraryId,
-                partId = pb.partId,
-                positionMs = pos,
-                durationMs = dur,
-                state = if (p.isPlaying && state == "playing") "playing" else if (state == "stopped") "stopped" else "paused"
-            )
-        }
+        PlaybackReporter.report(pb, p.currentPosition, dur, state)
     }
 }

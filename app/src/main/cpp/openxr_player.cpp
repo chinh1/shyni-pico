@@ -129,6 +129,7 @@ public:
     jmethodID midPanelPointer = nullptr;
     jmethodID midControllerAction = nullptr;
     jmethodID midXrInitFailed = nullptr;
+    jmethodID midXrSessionActive = nullptr;
 
     std::atomic<bool> running{false};
     std::atomic<bool> paused{false};
@@ -200,6 +201,8 @@ public:
     GLuint videoTex = 0;
     GLuint panelTex = 0;
     GLuint subTex = 0;
+    int panelAllocW = 0, panelAllocH = 0;
+    int subAllocW = 0, subAllocH = 0;
     GLuint rayVao = 0, rayVbo = 0;
 
     Mesh screenMesh;
@@ -225,6 +228,7 @@ public:
         midPanelPointer = env->GetMethodID(cls, "onPanelPointer", "(FFZZ)V");
         midControllerAction = env->GetMethodID(cls, "onControllerAction", "(I)V");
         midXrInitFailed = env->GetMethodID(cls, "onXrInitFailed", "(Ljava/lang/String;)V");
+        midXrSessionActive = env->GetMethodID(cls, "onXrSessionActive", "(Z)V");
 
         running.store(true);
         renderThread = std::thread([this]() { threadMain(); });
@@ -657,15 +661,27 @@ private:
         lastScreenScale = c.scale;
     }
 
-    void uploadTextureIfDirty(GLuint tex, std::mutex& mtx, PixelBuffer& buf) {
+    void uploadTextureIfDirty(GLuint tex, std::mutex& mtx, PixelBuffer& buf, int& allocW, int& allocH) {
         std::lock_guard<std::mutex> lock(mtx);
         if (!buf.dirty || buf.width <= 0 || buf.height <= 0 || buf.rgba.empty()) return;
         glBindTexture(GL_TEXTURE_2D, tex);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, buf.width, buf.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, buf.rgba.data());
+        if (buf.width != allocW || buf.height != allocH) {
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, buf.width, buf.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, buf.rgba.data());
+            allocW = buf.width;
+            allocH = buf.height;
+        } else {
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, buf.width, buf.height, GL_RGBA, GL_UNSIGNED_BYTE, buf.rgba.data());
+        }
         buf.dirty = false;
     }
 
-    void pollEvents() {
+    void notifySessionActive(JNIEnv* env, bool active) {
+        if (env && bridgeObj && midXrSessionActive) {
+            env->CallVoidMethod(bridgeObj, midXrSessionActive, active ? JNI_TRUE : JNI_FALSE);
+        }
+    }
+
+    void pollEvents(JNIEnv* env) {
         XrEventDataBuffer ev{XR_TYPE_EVENT_DATA_BUFFER};
         while (xrPollEvent(xrInstance, &ev) == XR_SUCCESS) {
             if (ev.type == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
@@ -674,15 +690,21 @@ private:
                 if (sessionState == XR_SESSION_STATE_READY) {
                     XrSessionBeginInfo bi{XR_TYPE_SESSION_BEGIN_INFO};
                     bi.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
-                    if (XR_SUCCEEDED(xrBeginSession(xrSession, &bi))) {
+                    if (XR_SUCCEEDED(xrBeginSession(xrSession, &bi)) && !sessionRunning) {
                         sessionRunning = true;
+                        notifySessionActive(env, true);
                     }
                 } else if (sessionState == XR_SESSION_STATE_STOPPING) {
                     if (sessionRunning) {
                         xrEndSession(xrSession);
                         sessionRunning = false;
+                        notifySessionActive(env, false);
                     }
                 } else if (sessionState == XR_SESSION_STATE_EXITING || sessionState == XR_SESSION_STATE_LOSS_PENDING) {
+                    if (sessionRunning) {
+                        sessionRunning = false;
+                        notifySessionActive(env, false);
+                    }
                     running.store(false);
                 }
             }
@@ -712,7 +734,7 @@ private:
         auto prevTime = std::chrono::steady_clock::now();
 
         while (running.load()) {
-            pollEvents();
+            pollEvents(env);
             if (!sessionRunning) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(16));
                 continue;
@@ -741,8 +763,8 @@ private:
                 }
 
                 // Upload updated VR Control Panel & Subtitle bitmaps
-                uploadTextureIfDirty(panelTex, panelMutex, panelBuf);
-                uploadTextureIfDirty(subTex, subMutex, subBuf);
+                uploadTextureIfDirty(panelTex, panelMutex, panelBuf, panelAllocW, panelAllocH);
+                uploadTextureIfDirty(subTex, subMutex, subBuf, subAllocW, subAllocH);
                 float localTexMat[16];
                 {
                     std::lock_guard<std::mutex> lock(texMatMutex);

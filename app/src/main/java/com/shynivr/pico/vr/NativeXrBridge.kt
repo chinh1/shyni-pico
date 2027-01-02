@@ -16,6 +16,7 @@ class NativeXrBridge(
         fun onPanelPointer(u: Float, v: Float, hovered: Boolean, clicked: Boolean)
         fun onControllerAction(action: Int)
         fun onXrInitFailed(reason: String)
+        fun onXrSessionActive(active: Boolean)
     }
 
     fun start(activity: Activity): Boolean = nativeStart(activity)
@@ -55,6 +56,9 @@ class NativeXrBridge(
 
     @Suppress("unused")
     fun onXrInitFailed(reason: String) = listener.onXrInitFailed(reason)
+
+    @Suppress("unused")
+    fun onXrSessionActive(active: Boolean) = listener.onXrSessionActive(active)
 
     private external fun nativeStart(activity: Activity): Boolean
     private external fun nativeStop()
