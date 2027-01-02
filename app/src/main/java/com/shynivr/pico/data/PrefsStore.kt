@@ -8,10 +8,16 @@ import java.util.UUID
 
 /**
  * Simple SharedPreferences-backed configuration store.
- * Accessible from both MainActivity and the :vr player process (MODE_PRIVATE).
+ *
+ * SharedPreferences is NOT multi-process safe, and MainActivity (main process) and
+ * VrPlayerActivity (:vr process) both persist preferences. Account credentials live in
+ * [PREF_NAME] (written only by the main process) while player preferences live in a
+ * separate [PREF_NAME_PLAYER] file, so the :vr process can never clobber the auth token,
+ * password, or server URL with a stale snapshot.
  */
 object PrefsStore {
     private const val PREF_NAME = "shyni_vr_prefs"
+    private const val PREF_NAME_PLAYER = "shyni_vr_player_prefs"
     private const val KEY_SERVER_URL = "server_url"
     private const val KEY_USERNAME = "username"
     private const val KEY_PASSWORD = "password"
@@ -25,11 +31,19 @@ object PrefsStore {
     private const val KEY_PLAYER_LABEL = "preferred_player_label"
 
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+    private lateinit var appContext: Context
     private lateinit var prefs: SharedPreferences
+    private var playerPrefsRef: SharedPreferences? = null
+
+    private val playerPrefs: SharedPreferences
+        get() = playerPrefsRef ?: appContext
+            .getSharedPreferences(PREF_NAME_PLAYER, Context.MODE_PRIVATE)
+            .also { playerPrefsRef = it }
 
     fun init(context: Context) {
         if (!::prefs.isInitialized) {
-            prefs = context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            appContext = context.applicationContext
+            prefs = appContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
             if (prefs.getString(KEY_DEVICE_ID, null).isNullOrBlank()) {
                 prefs.edit().putString(KEY_DEVICE_ID, "pico-${UUID.randomUUID()}").apply()
             }
@@ -92,11 +106,16 @@ object PrefsStore {
     )
 
     fun saveVrPrefs(vr: VrPreferences) {
-        prefs.edit().putString(KEY_VR_PREFS, json.encodeToString(vr)).apply()
+        playerPrefs.edit().putString(KEY_VR_PREFS, json.encodeToString(vr)).apply()
     }
 
     fun loadVrPrefs(): VrPreferences {
-        val raw = prefs.getString(KEY_VR_PREFS, null) ?: return VrPreferences()
+        // One-time migration from the legacy location (account prefs file).
+        val raw = playerPrefs.getString(KEY_VR_PREFS, null)
+            ?: prefs.getString(KEY_VR_PREFS, null)?.also {
+                playerPrefs.edit().putString(KEY_VR_PREFS, it).apply()
+            }
+            ?: return VrPreferences()
         return runCatching { json.decodeFromString<VrPreferences>(raw) }.getOrDefault(VrPreferences())
     }
 

@@ -113,6 +113,12 @@ class Player2DActivity : ComponentActivity() {
             override fun onTracksChanged(tracks: Tracks) {
                 updateLabels(tracks)
             }
+
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                if (!isPlaying && player.playbackState == Player.STATE_READY) {
+                    reportState("paused")
+                }
+            }
         })
 
         val subs = pb.subtitles.mapNotNull { sub ->

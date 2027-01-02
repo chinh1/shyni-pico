@@ -845,8 +845,9 @@ private:
                         xrGetActionStateVector2f(xrSession, &tsGi, &ts);
                         if (ts.isActive && seekCooldown <= 0.0f) {
                             if (std::fabs(ts.currentState.x) > 0.72f) {
+                                // Hold-to-scrub: repeat every 200 ms while the stick is held.
                                 env->CallVoidMethod(bridgeObj, midControllerAction, ts.currentState.x > 0 ? 4 : 3);
-                                seekCooldown = 0.5f;
+                                seekCooldown = 0.2f;
                             } else if (std::fabs(ts.currentState.y) > 0.72f) {
                                 // Left stick Y = Volume, Right stick Y = Screen Size!
                                 int act = (h == 0)
